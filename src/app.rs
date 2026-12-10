@@ -65,6 +65,53 @@ pub struct Channel {
     pub secret: [u8; 16],
 }
 
+/// What sort of channel this is, worked out from its key.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ChannelKind {
+    /// The well-known public channel every MeshCore node has.
+    Public,
+    /// Key derived from the name: anyone who knows the name can join.
+    Hashtag,
+    /// Any other key: only people given the key can read it.
+    Private,
+}
+
+/// Key of the default public channel.
+pub const PUBLIC_CHANNEL_KEY: [u8; 16] = [0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a, 0xc9, 0xe5, 0xed, 0xba, 0xa1, 0x15, 0xcd, 0x72];
+
+impl Channel {
+    pub fn kind(&self) -> ChannelKind {
+        if self.secret == PUBLIC_CHANNEL_KEY {
+            return ChannelKind::Public;
+        }
+        // Accept the name as stored, with or without its '#', and lower-cased.
+        let bare = self.name.trim().trim_start_matches('#');
+        let derived = [format!("#{bare}"), format!("#{}", bare.to_lowercase())];
+        if !bare.is_empty() && derived.iter().any(|n| util::hashtag_secret(n) == self.secret) {
+            ChannelKind::Hashtag
+        } else {
+            ChannelKind::Private
+        }
+    }
+}
+
+impl ChannelKind {
+    pub fn icon(self) -> &'static str {
+        match self {
+            ChannelKind::Public => "🌐",
+            ChannelKind::Hashtag => "#",
+            ChannelKind::Private => "🔒",
+        }
+    }
+    pub fn describe(self) -> &'static str {
+        match self {
+            ChannelKind::Public => "Public channel: every MeshCore node can read it",
+            ChannelKind::Hashtag => "Hashtag channel: anyone who knows the name can join",
+            ChannelKind::Private => "Private channel: only people with the key can read it",
+        }
+    }
+}
+
 /// Per-contact state for repeaters / room servers / sensors.
 #[derive(Default)]
 pub struct Remote {
@@ -1490,6 +1537,19 @@ mod tests {
         let mut f = vec![proto::PUSH_LOG_RX_DATA, 24, (-80i8) as u8];
         f.extend(raw);
         app.on_frame(&f);
+    }
+
+    #[test]
+    fn channel_kinds_from_keys() {
+        let ch = |name: &str, secret: [u8; 16]| Channel { idx: 0, name: name.into(), secret };
+        assert_eq!(ch("Public", PUBLIC_CHANNEL_KEY).kind(), ChannelKind::Public);
+        assert_eq!(PUBLIC_CHANNEL_KEY.to_vec(), util::b64_decode("izOH6cXN6mrJ5e26oRXNcg==").unwrap());
+        assert_eq!(ch("#test", util::hashtag_secret("#test")).kind(), ChannelKind::Hashtag);
+        assert_eq!(ch("test", util::hashtag_secret("#test")).kind(), ChannelKind::Hashtag);
+        assert_eq!(ch("#London", util::hashtag_secret("#london")).kind(), ChannelKind::Hashtag);
+        // A '#' in the name doesn't make it a hashtag channel if the key is random.
+        assert_eq!(ch("#random", [7; 16]).kind(), ChannelKind::Private);
+        assert_eq!(ch("GCH", [9; 16]).kind(), ChannelKind::Private);
     }
 
     #[test]

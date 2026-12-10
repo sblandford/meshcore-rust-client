@@ -11,7 +11,6 @@ use std::sync::Arc;
 #[derive(PartialEq, Clone, Copy)]
 enum Filter {
     All,
-    Favourites,
     Companions,
     Repeaters,
     Rooms,
@@ -104,6 +103,7 @@ pub struct Gui {
     compose: HashMap<ChatKey, String>,
     search: String,
     filter: Filter,
+    favourites_only: bool,
     password: String,
     confirm: Option<(String, Box<dyn Fn(&mut App)>)>,
     title: String,
@@ -139,6 +139,7 @@ impl Gui {
             compose: HashMap::new(),
             search: String::new(),
             filter: Filter::All,
+            favourites_only: false,
             password: String::new(),
             confirm: None,
             title: String::new(),
@@ -299,7 +300,9 @@ impl Gui {
                 let key = ChatKey::Channel(c.secret);
                 let unread = self.app.chats.get(&key).map(|c| c.unread).unwrap_or(0);
                 let label = if c.name.is_empty() { format!("Channel {}", c.idx) } else { c.name.clone() };
-                self.list_row(ui, key, "#", &label, String::new(), unread);
+                let kind = c.kind();
+                let sub = if kind == crate::app::ChannelKind::Private { "private".to_string() } else { String::new() };
+                self.list_row(ui, key, kind.icon(), &label, sub, unread);
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -315,7 +318,6 @@ impl Gui {
                         .width(96.0)
                         .selected_text(match self.filter {
                             Filter::All => "All",
-                            Filter::Favourites => "Favourites",
                             Filter::Companions => "Companions",
                             Filter::Repeaters => "Repeaters",
                             Filter::Rooms => "Rooms",
@@ -324,7 +326,6 @@ impl Gui {
                         .show_ui(ui, |ui| {
                             for (f, l) in [
                                 (Filter::All, "All"),
-                                (Filter::Favourites, "Favourites"),
                                 (Filter::Companions, "Companions"),
                                 (Filter::Repeaters, "Repeaters"),
                                 (Filter::Rooms, "Rooms"),
@@ -335,14 +336,15 @@ impl Gui {
                         });
                 });
             });
+            ui.checkbox(&mut self.favourites_only, "★ Favourites only").on_hover_text("Show only contacts marked as favourite (of the type chosen above)");
             let mut list: Vec<&Contact> = self
                 .app
                 .contacts
                 .iter()
                 .filter(|c| q.is_empty() || c.name.to_lowercase().contains(&q))
+                .filter(|c| !self.favourites_only || c.is_favourite())
                 .filter(|c| match self.filter {
                     Filter::All => true,
-                    Filter::Favourites => c.is_favourite(),
                     Filter::Companions => c.kind == proto::ADV_CHAT,
                     Filter::Repeaters => c.kind == proto::ADV_REPEATER,
                     Filter::Rooms => c.kind == proto::ADV_ROOM,
@@ -374,7 +376,7 @@ impl Gui {
                 let unread = self.app.chats.get(&key).map(|c| c.unread).unwrap_or(0);
                 self.list_row(ui, key, ic, &name, sub, unread);
             }
-            if !orphans.is_empty() && self.filter == Filter::All && q.is_empty() {
+            if !orphans.is_empty() && self.filter == Filter::All && !self.favourites_only && q.is_empty() {
                 ui.add_space(6.0);
                 ui.label(RichText::new("Other conversations").small().color(Color32::GRAY));
                 for key in orphans {
@@ -534,9 +536,9 @@ impl Gui {
                     ui.label(RichText::new(format!("Not in your contact list ({})", hex(&pk[..6]))).small().color(Color32::GRAY));
                 }
                 (ChatKey::Channel(s), _) => {
-                    let idx = self.app.channels.iter().find(|c| &c.secret == s).map(|c| c.idx);
-                    ui.label(RichText::new(match idx {
-                        Some(i) => format!("Channel slot {i} · key {}", hex(&s[..4])),
+                    let ch = self.app.channels.iter().find(|c| &c.secret == s);
+                    ui.label(RichText::new(match ch {
+                        Some(c) => format!("{} {} · slot {} · key {}", c.kind().icon(), c.kind().describe(), c.idx, hex(&s[..4])),
                         None => "This channel is no longer configured on the radio".into(),
                     }).small().color(Color32::GRAY));
                 }
@@ -1223,10 +1225,17 @@ impl Gui {
         let max = self.app.device.as_ref().map(|d| d.max_channels).unwrap_or(0);
         ui.label(format!("{} of {max} channel slots used", self.app.channels.len()));
         let chans = self.app.channels.clone();
-        egui::Grid::new("chans").num_columns(3).striped(true).show(ui, |ui| {
+        egui::Grid::new("chans").num_columns(4).striped(true).show(ui, |ui| {
             for c in chans {
                 ui.label(format!("{}", c.idx));
                 ui.label(&c.name);
+                let kind = c.kind();
+                ui.label(format!("{} {}", kind.icon(), match kind {
+                    crate::app::ChannelKind::Public => "public",
+                    crate::app::ChannelKind::Hashtag => "hashtag",
+                    crate::app::ChannelKind::Private => "private",
+                }))
+                .on_hover_text(kind.describe());
                 ui.horizontal(|ui| {
                     if ui.small_button("Edit").clicked() {
                         self.chan = Some(ChanForm { kind: 2, name: c.name.clone(), secret: hex(&c.secret), edit: Some(c.idx) });

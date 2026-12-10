@@ -109,7 +109,8 @@ fn probe_cli(arg: &str, pin: u32) {
             link.send(proto::get_channel(i));
             if let Some(proto::Frame::ChannelInfo { idx, name, secret }) = next(&|f| matches!(f, proto::Frame::ChannelInfo { .. } | proto::Frame::Err(_))) {
                 if !name.is_empty() {
-                    println!("CHANNEL {idx}: {name}");
+                    let kind = app::Channel { idx, name: name.clone(), secret }.kind();
+                    println!("CHANNEL {idx}: {name}  [{kind:?}]");
                     channels.push((name, secret));
                 }
             }
