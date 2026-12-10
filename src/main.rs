@@ -4,10 +4,13 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod directory;
 mod fonts;
 mod link;
 mod proto;
+mod route;
 mod store;
+mod tiles;
 mod ui;
 mod util;
 
@@ -83,12 +86,29 @@ fn probe_cli(arg: &str, pin: u32) {
         }
     }
     println!("connected in {:.1}s", t.elapsed().as_secs_f32());
+    // Passive mode: send nothing (safe while another app uses the radio), just listen.
+    // MC_PROBE_PASSIVE="lat,lon,freq_khz,bw_hz,sf"; hashtag channels from MC_PROBE_CHANNELS="#a,#b".
+    if let Ok(me) = std::env::var("MC_PROBE_PASSIVE") {
+        let v: Vec<f64> = me.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        let me_info = (v.len() == 5).then(|| proto::SelfInfo { lat: v[0], lon: v[1], freq_khz: v[2] as u32, bw_hz: v[3] as u32, sf: v[4] as u8, ..Default::default() });
+        let mut channels = vec![("Public".to_string(), app::PUBLIC_CHANNEL_KEY)];
+        for n in std::env::var("MC_PROBE_CHANNELS").unwrap_or_default().split(',').map(str::trim).filter(|n| !n.is_empty()) {
+            channels.push((n.to_string(), util::hashtag_secret(n)));
+        }
+        let secs = std::env::var("MC_PROBE_LISTEN").ok().and_then(|v| v.parse().ok()).unwrap_or(120u64);
+        listen_routes(&rx, secs, &channels, me_info, Vec::new());
+        drop(link);
+        std::thread::sleep(Duration::from_secs(2));
+        return;
+    }
     link.send(proto::device_query());
     if let Some(proto::Frame::DeviceInfo(d)) = next(&|f| matches!(f, proto::Frame::DeviceInfo(_))) {
         println!("DEVICE: {d:?}");
         link.send(proto::app_start());
+        let mut me_info = None;
         if let Some(proto::Frame::SelfInfo(s)) = next(&|f| matches!(f, proto::Frame::SelfInfo(_))) {
             println!("SELF: name={} key={} freq={} kHz bw={} Hz sf={} cr={} tx={} dBm", s.name, util::hex(&s.pubkey[..8]), s.freq_khz, s.bw_hz, s.sf, s.cr, s.tx_power);
+            me_info = Some(s);
         }
         for (label, code) in [
             ("AUTO-ADD", proto::CMD_GET_AUTOADD_CONFIG),
@@ -117,10 +137,12 @@ fn probe_cli(arg: &str, pin: u32) {
         }
         link.send(proto::get_contacts(0));
         let mut n = 0;
-        while let Some(f) = next(&|f| matches!(f, proto::Frame::Contact(_) | proto::Frame::EndOfContacts)) {
+        let mut all_contacts = Vec::new();
+        while let Some(f) = next(&|f| matches!(f, proto::Frame::Contact(_) | proto::Frame::EndOfContacts(_))) {
             match f {
                 proto::Frame::Contact(c) => {
                     n += 1;
+                    all_contacts.push(c.clone());
                     if n <= 8 {
                         println!("CONTACT: {:<24} {:<12} {}", c.name, proto::type_name(c.kind), c.route_text());
                     }
@@ -132,9 +154,26 @@ fn probe_cli(arg: &str, pin: u32) {
         // Listen to overheard traffic and check channel packets decrypt (counts only, no content).
         let secs = std::env::var("MC_PROBE_LISTEN").ok().and_then(|v| v.parse().ok()).unwrap_or(0u64);
         if secs > 0 {
+            listen_routes(&rx, secs, &channels, me_info.clone(), all_contacts.clone());
+        }
+    }
+    drop(link);
+    std::thread::sleep(Duration::from_secs(2));
+}
+
+/// Listen to overheard packets: count channel posts that decrypt, and resolve their routes
+/// (relay names only; no message content is printed).
+fn listen_routes(rx: &std::sync::mpsc::Receiver<link::LinkEvent>, secs: u64, channels: &[(String, [u8; 16])], me_info: Option<proto::SelfInfo>, all_contacts: Vec<proto::Contact>) {
+    use link::LinkEvent;
+    use std::time::{Duration, Instant};
+
             println!("Listening for {secs} s…");
             let (mut total, mut grp, mut ok) = (0, 0, 0);
             let mut per: std::collections::BTreeMap<String, u32> = Default::default();
+            let mut routes: Vec<(String, app::HeardPath)> = Vec::new();
+            let mut route_app = app::App::new(std::sync::Arc::new(|| {}));
+            route_app.me = me_info.clone();
+            route_app.contacts = all_contacts.clone();
             let t = Instant::now();
             while t.elapsed() < Duration::from_secs(secs) {
                 if let Ok(LinkEvent::Frame(f)) = rx.recv_timeout(Duration::from_millis(500)) {
@@ -145,20 +184,96 @@ fn probe_cli(arg: &str, pin: u32) {
                             if let Some((name, _)) = channels.iter().find(|(_, s)| proto::decrypt_group_text(p.payload, s).is_some()) {
                                 ok += 1;
                                 *per.entry(name.clone()).or_default() += 1;
+                                if raw[0] & 3 < 2 {
+                                    routes.push((name.clone(), app::HeardPath { hashes: p.path.to_vec(), hash_size: p.hash_size as u8, snr: 0.0 }));
+                                }
                             }
                         }
                     }
                 }
             }
             println!("Heard {total} packets: {grp} channel posts, {ok} decrypted with your channel keys {per:?}");
+            for (ch, hp) in routes {
+                let hops = route_app.route_hops(&hp, None);
+                let names: Vec<String> = hops
+                    .iter()
+                    .map(|h| {
+                        let n = h.chosen.as_ref().map(|c| c.name.clone()).unwrap_or_else(|| "?".into());
+                        let conf = match h.confidence {
+                            route::Confidence::Unique => "unique".to_string(),
+                            route::Confidence::BestFit(k) => format!("best of {k}"),
+                            route::Confidence::Guess(k) => format!("guess of {k}"),
+                            route::Confidence::Unknown => "unknown".into(),
+                        };
+                        format!("{} {n} [{conf}]", util::hex(&h.hash))
+                    })
+                    .collect();
+                let area = hops.first().and_then(|h| h.chosen.as_ref()).and_then(|c| c.pos).map(|p| format!(" | sender within ~20 km of {:.3},{:.3}", p.0, p.1)).unwrap_or_default();
+                println!("ROUTE on {ch}: {}{area}", if names.is_empty() { "direct".into() } else { names.join(" -> ") });
+            }
         }
-    }
-    drop(link);
-    std::thread::sleep(Duration::from_secs(2));
-}
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    // `--lookup <hex prefix>...`: name nodes from the online directory (downloading it if needed).
+    if let Some(i) = args.iter().position(|a| a == "--lookup") {
+        let t = std::time::Instant::now();
+        let dir = match directory::Directory::load() {
+            Some(d) => d,
+            None => {
+                println!("Downloading the node directory from {}…", directory::SOURCE_URL);
+                match directory::download() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        println!("error: {e}");
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        println!("{} nodes (fetched {}), ready in {:.1}s", dir.nodes.len(), util::fmt_time(dir.fetched), t.elapsed().as_secs_f32());
+        for h in &args[i + 1..] {
+            let Some(p) = util::unhex(h) else { continue };
+            let m = dir.matches(&p);
+            match m {
+                [] => println!("{h}: not in the directory"),
+                [n] => println!("{h}: {} ({}, last seen {})", n.name, proto::type_name(n.kind), util::ago(n.last_advert as u64)),
+                many => println!("{h}: {} matches, e.g. {}", many.len(), many.iter().take(3).map(|n| n.name.as_str()).collect::<Vec<_>>().join(", ")),
+            }
+        }
+        return Ok(());
+    }
+    // `--route <hex path> <bytes per hop>`: resolve a route offline using contacts-less directory data;
+    // our position/radio from MC_PROBE_PASSIVE="lat,lon,freq_khz,bw_hz,sf".
+    if let Some(i) = args.iter().position(|a| a == "--route") {
+        let mut a = app::App::new(std::sync::Arc::new(|| {}));
+        if let Ok(me) = std::env::var("MC_PROBE_PASSIVE") {
+            let v: Vec<f64> = me.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if v.len() == 5 {
+                a.me = Some(proto::SelfInfo { lat: v[0], lon: v[1], freq_khz: v[2] as u32, bw_hz: v[3] as u32, sf: v[4] as u8, ..Default::default() });
+            }
+        }
+        let hashes = args.get(i + 1).and_then(|h| util::unhex(h)).unwrap_or_default();
+        let size: u8 = args.get(i + 2).and_then(|s| s.parse().ok()).unwrap_or(1);
+        let hops = a.route_hops(&app::HeardPath { hashes, hash_size: size, snr: 0.0 }, None);
+        let mut prev: Option<(f64, f64)> = None;
+        for h in &hops {
+            let c = h.chosen.as_ref();
+            let p = c.and_then(|c| c.pos);
+            let d = match (prev, p) {
+                (Some(a), Some(b)) => format!("{:.0} km", directory::distance_km(a.0, a.1, b.0, b.1)),
+                _ => "-".into(),
+            };
+            println!("{:<6} {:<28} {:?}  leg {d}", util::hex(&h.hash), c.map(|c| c.name.as_str()).unwrap_or("?"), h.confidence);
+            if p.is_some() {
+                prev = p;
+            }
+        }
+        if let (Some(a), Some(me)) = (prev, a.me.as_ref()) {
+            println!("{:<6} {:<28} last leg {:.0} km", "", "you", directory::distance_km(a.0, a.1, me.lat, me.lon));
+        }
+        return Ok(());
+    }
     // `--check-fonts <text>`: report which system fonts would be loaded to draw <text>.
     if let Some(i) = args.iter().position(|a| a == "--check-fonts") {
         let ctx = eframe::egui::Context::default();

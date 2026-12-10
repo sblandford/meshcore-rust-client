@@ -18,6 +18,9 @@ finish-args:
   - --device=all
   # Bluetooth LE via BlueZ on the system bus
   - --system-talk-name=org.bluez
+  # Optional online node directory (map.meshcore.io) and map tiles (tile.openstreetmap.org);
+  # only used if switched on
+  - --share=network
 build-options:
   append-path: /usr/lib/sdk/rust-stable/bin
 modules:

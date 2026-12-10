@@ -20,6 +20,12 @@ companion radios. It runs on Linux, Windows and macOS, and connects over **USB s
 - **Repeaters:** log in as admin, remote CLI console, status (battery, noise floor, packet counters, airtime, uptime and so on),
   telemetry, **ping** (round-trip time and SNR both ways), trace route (out and back, with per-hop SNR),
   neighbour list, owner info and path discovery.
+- **Remote administration** (⚙ Manage… once logged in as admin, for repeaters, room servers and sensors):
+  information (firmware, board, clock, power), all settings (identity, location, owner info, radio, TX power,
+  tuning, repeat, advert intervals, flood limits, loop detection, passwords), actions (adverts, clock sync,
+  clear stats, discover neighbours, power saving, logging, temporary radio settings, OTA, reboot, shut down),
+  neighbours (view, remove), access list (view, change roles, add, remove), sensor settings and GPS, regions,
+  and a command log. Commands are queued one at a time and tagged so replies are matched reliably.
   Repeater and room-server passwords can be remembered after a successful login (shown as `•••••••• saved` in the
   password box); they are kept in `passwords.txt` in the data folder below, readable only by your user account.
 - **Contacts:** list with type filter, search, favourites and last-heard time. Reset path, set a route manually,
@@ -35,6 +41,18 @@ companion radios. It runs on Linux, Windows and macOS, and connects over **USB s
 - **Device:** model and firmware, battery, storage, core/radio/packet statistics, clock check and sync, the
   radio's own telemetry, sensor settings (such as GPS), local command console (firmware v1.18+), BLE PIN,
   private key export and import, reboot and factory reset.
+- **Message routes:** for received messages, the route(s) they took are captured from the packets your radio
+  overhears (while the app is connected) and shown in Message details: each relay named from your contacts or the
+  node directory, hashes shared by several repeaters resolved by choosing the most geographically plausible chain
+  (short realistic links, near you, recently active), the sender's approximate area (near the first relay) when
+  they haven't advertised a location, and a small route map, optionally over an OpenStreetMap background
+  (off by default; tiles cached for 30 days, © OpenStreetMap contributors). Channel posts are matched exactly
+  by decryption.
+- **Node directory (optional, off by default):** names relays, repeater neighbours and unknown senders that
+  aren't in your contacts, using the public node list of the official MeshCore map (map.meshcore.io; no account
+  or API key). The whole list (about 20 MB) is downloaded once a day with your system's `curl`, so nothing reveals
+  which nodes you look up, and kept as a 5 MB index. Short route hashes are matched to repeaters on your radio
+  settings near you, and marked "?" when still ambiguous. Nodes found there can be added to your contacts.
 - **Emoji and other scripts:** modern emoji are drawn with a bundled monochrome Noto Emoji. Text in other
   scripts (Chinese, Japanese, Korean, Arabic, Indic, Thai and so on) uses your system's fonts, which are loaded
   only when such text appears.
@@ -98,6 +116,8 @@ itself are all implemented in-tree.
 meshcore-rust-client --scan                      # list serial ports and MeshCore BLE radios
 meshcore-rust-client --probe /dev/ttyACM0        # read-only connection test (device info, channels, contacts)
 meshcore-rust-client --probe <BLE id> [PIN]      # BLE id as shown by --scan
+meshcore-rust-client --route 8faf7e3204 1             # resolve a route's relay hashes (bytes per hop)
+meshcore-rust-client --lookup 9b1aa984 5a         # name nodes from the node directory (downloads it if needed)
 meshcore-rust-client --check-fonts "text"        # which system fonts are needed to draw some text
 ```
 

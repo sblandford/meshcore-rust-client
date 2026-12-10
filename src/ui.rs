@@ -5,7 +5,10 @@ use crate::link::{serial, Scanner, Target};
 use crate::proto::{self, Contact};
 use crate::util::{self, hex};
 use eframe::egui::{self, Align, Color32, Layout, RichText, ScrollArea};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+mod admin;
+use admin::ManageTab;
 use std::sync::Arc;
 
 #[derive(PartialEq, Clone, Copy)]
@@ -85,6 +88,7 @@ struct ChanForm {
 
 pub struct Gui {
     app: App,
+    tiles: crate::tiles::Tiles,
     fonts: crate::fonts::Fonts,
     /// Size of the text sets last checked for missing glyphs.
     font_check: (usize, usize, usize, usize, usize),
@@ -109,7 +113,18 @@ pub struct Gui {
     confirm: Option<(String, Box<dyn Fn(&mut App)>)>,
     title: String,
     info: Option<(ChatKey, u64)>,
+    /// Which of a message's routes the details window shows.
+    route_sel: usize,
+    /// Route map view the user has zoomed/panned: (message id, route, zoom, centre in zoom-0
+    /// world pixels, scroll accumulated towards the next zoom step).
+    map_view: Option<(u64, usize, u8, (f64, f64), f32)>,
     route: Option<RouteForm>,
+    /// Node whose Manage window is open.
+    manage: Option<[u8; 32]>,
+    manage_tab: ManageTab,
+    /// Edit buffers in the Manage window, by setting key; keys in `admin_dirty` were edited by the user.
+    admin_edits: HashMap<String, String>,
+    admin_dirty: HashSet<String>,
     block_name: String,
 }
 
@@ -121,7 +136,17 @@ impl Gui {
         let ctx = cc.egui_ctx.clone();
         let app = App::new(Arc::new(move || ctx.request_repaint()));
         let pin = app.settings.get("ble_pin").unwrap_or("123456").to_string();
-        Gui {
+        let filter = match app.settings.get("contact_filter") {
+            Some("companions") => Filter::Companions,
+            Some("repeaters") => Filter::Repeaters,
+            Some("rooms") => Filter::Rooms,
+            Some("sensors") => Filter::Sensors,
+            _ => Filter::All,
+        };
+        let favourites_only = app.settings.get("favourites_only") == Some("1");
+        let tiles_ctx = cc.egui_ctx.clone();
+        let mut gui = Gui {
+            tiles: crate::tiles::Tiles::new(Arc::new(move || tiles_ctx.request_repaint())),
             fonts: crate::fonts::Fonts::install(&cc.egui_ctx),
             font_check: (usize::MAX, 0, 0, 0, 0),
             app,
@@ -139,16 +164,29 @@ impl Gui {
             import: None,
             compose: HashMap::new(),
             search: String::new(),
-            filter: Filter::All,
-            favourites_only: false,
+            filter,
+            favourites_only,
             password: String::new(),
             remember_password: true,
             confirm: None,
             title: String::new(),
             info: None,
+            route_sel: 0,
+            map_view: None,
             route: None,
+            manage: None,
+            manage_tab: ManageTab::Overview,
+            admin_edits: HashMap::new(),
+            admin_dirty: HashSet::new(),
             block_name: String::new(),
+        };
+        // Reconnect to the last radio at start-up (optional, on by default).
+        if gui.app.settings.get("auto_reconnect") != Some("0") {
+            if let Some(t) = gui.last_target() {
+                gui.connect(t);
+            }
         }
+        gui
     }
 
     /// Load system fonts for any characters in names or messages the bundled fonts can't draw.
@@ -221,19 +259,34 @@ impl Gui {
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             match self.app.conn.clone() {
-                Conn::Disconnected => {
-                    if ui.button("🔌 Connect…").clicked() {
-                        self.ports = serial::list_ports();
-                        self.show_connect = true;
+                Conn::Disconnected => match self.app.reconnect_status() {
+                    Some((n, wait)) => {
+                        if ui.button("Stop").on_hover_text("Stop reconnecting").clicked() {
+                            self.app.disconnect();
+                        }
+                        if ui.button("Reconnect now").clicked() {
+                            self.app.reconnect_now();
+                        }
+                        let when = wait.map(|w| format!("in {w} s")).unwrap_or_else(|| "now".into());
+                        ui.label(RichText::new(format!("Connection lost – reconnecting {when} (attempt {n})")).color(Color32::from_rgb(240, 200, 90)));
                     }
-                    ui.label(RichText::new("Not connected").color(Color32::GRAY));
-                }
+                    None => {
+                        if ui.button("🔌 Connect…").clicked() {
+                            self.ports = serial::list_ports();
+                            self.show_connect = true;
+                        }
+                        ui.label(RichText::new("Not connected").color(Color32::GRAY));
+                    }
+                },
                 Conn::Connecting(s) => {
                     if ui.button("Cancel").clicked() {
                         self.app.disconnect();
                     }
                     ui.spinner();
-                    ui.label(s);
+                    match self.app.reconnect_status() {
+                        Some((n, _)) => ui.label(format!("Reconnecting (attempt {n}): {s}")),
+                        None => ui.label(s),
+                    };
                 }
                 Conn::Connected => {
                     if ui.button("Disconnect").clicked() {
@@ -333,12 +386,17 @@ impl Gui {
                                 (Filter::Rooms, "Rooms"),
                                 (Filter::Sensors, "Sensors"),
                             ] {
-                                ui.selectable_value(&mut self.filter, f, l);
+                                if ui.selectable_value(&mut self.filter, f, l).changed() {
+                                    self.app.settings.set("contact_filter", &l.to_lowercase());
+                                }
                             }
                         });
                 });
             });
-            ui.checkbox(&mut self.favourites_only, "★ Favourites only").on_hover_text("Show only contacts marked as favourite (of the type chosen above)");
+            if ui.checkbox(&mut self.favourites_only, "★ Favourites only").on_hover_text("Show only contacts marked as favourite (of the type chosen above)").changed() {
+                self.app.settings.set("favourites_only", if self.favourites_only { "1" } else { "0" });
+            }
+            ui.add_space(6.0);
             let mut list: Vec<&Contact> = self
                 .app
                 .contacts
@@ -475,6 +533,107 @@ impl Gui {
         self.chat_menu(ui, key, contact.as_ref());
     }
 
+    /// Name for a key prefix (contacts, then the online directory), with details on hover and an
+    /// "Add" button for nodes found only in the directory.
+    pub(super) fn node_name_cell(&mut self, ui: &mut egui::Ui, prefix: &[u8]) {
+        let Some(r) = self.app.resolve(prefix, false) else {
+            ui.label(RichText::new(hex(prefix)).monospace());
+            return;
+        };
+        ui.horizontal(|ui| {
+            let unsure = if r.candidates > 1 { "?" } else { "" };
+            let label = ui.label(format!("{}{unsure} ({})", r.name, hex(prefix)));
+            if !r.from_directory {
+                return;
+            }
+            ui.label(RichText::new("map").small().color(Color32::GRAY));
+            let mut tip = format!("From the online node directory (map.meshcore.io)\n{}", proto::type_name(r.kind));
+            if r.last_advert > 0 {
+                tip += &format!(" · last seen {}", util::ago(r.last_advert as u64));
+            }
+            if r.lat != 0.0 || r.lon != 0.0 {
+                tip += &format!("\n{:.4}, {:.4}", r.lat, r.lon);
+            }
+            if r.candidates > 1 {
+                tip += &format!("\nBest of {} nodes sharing this prefix", r.candidates);
+            }
+            label.on_hover_text(tip);
+            if r.candidates == 1 && ui.add_enabled(self.app.connected(), egui::Button::new("Add").small()).on_hover_text("Add to your contacts").clicked() {
+                self.app.add_from_directory(r.pubkey);
+            }
+        });
+    }
+
+    /// Under a list of nodes: if some can't be named, offer the node directory (or show its state).
+    pub(super) fn directory_hint(&mut self, ui: &mut egui::Ui, prefixes: &[Vec<u8>]) {
+        let unnamed = prefixes.iter().filter(|p| self.app.resolve(p, false).is_none()).count();
+        if unnamed == 0 {
+            return;
+        }
+        let plural = if unnamed == 1 { "node isn't" } else { "nodes aren't" };
+        let downloading = self.app.dir_status.as_deref().map(|s| s.starts_with("Downloading")).unwrap_or(false);
+        ui.horizontal_wrapped(|ui| {
+            if !self.app.directory_enabled() {
+                ui.label(RichText::new(format!("{unnamed} {plural} in your contacts.")).small().color(Color32::GRAY));
+                if ui
+                    .small_button("Switch on node directory")
+                    .on_hover_text("Name them using the public node list of the official MeshCore map (map.meshcore.io): about 20 MB, refreshed daily. You can switch it off again in Settings › Node.")
+                    .clicked()
+                {
+                    self.app.set_directory_enabled(true);
+                }
+            } else if downloading {
+                ui.spinner();
+                ui.label(RichText::new("Downloading the node directory…").small().color(Color32::GRAY));
+            } else if let Some(e) = self.app.dir_status.clone() {
+                ui.label(RichText::new(e).small().color(Color32::from_rgb(240, 200, 90)));
+                if ui.small_button("Retry").clicked() {
+                    self.app.update_directory();
+                }
+            } else {
+                let s = if unnamed == 1 { "isn't" } else { "aren't" };
+                ui.label(RichText::new(format!("{unnamed} {s} in the node directory either.")).small().color(Color32::GRAY));
+            }
+        });
+    }
+
+    fn directory_settings(&mut self, ui: &mut egui::Ui) {
+        let mut on = self.app.directory_enabled();
+        if ui.checkbox(&mut on, "Name unknown nodes using the online node directory (map.meshcore.io)").changed() {
+            self.app.set_directory_enabled(on);
+        }
+        ui.label(
+            RichText::new("Downloads the official MeshCore map's public node list (about 20 MB) once a day, so relays, neighbours and unknown senders can be named. The whole list is downloaded, so nothing reveals which nodes you look up.")
+                .small()
+                .color(Color32::GRAY),
+        );
+        if on {
+            ui.horizontal(|ui| {
+                match (&self.app.directory, &self.app.dir_status) {
+                    (_, Some(st)) if st.starts_with("Downloading") => {
+                        ui.spinner();
+                        ui.label(st);
+                    }
+                    (Some(d), st) => {
+                        ui.label(format!("{} nodes, updated {}", d.nodes.len(), util::fmt_time(d.fetched)));
+                        if let Some(e) = st {
+                            ui.colored_label(Color32::from_rgb(240, 200, 90), e);
+                        }
+                    }
+                    (None, Some(e)) => {
+                        ui.colored_label(Color32::from_rgb(240, 200, 90), e);
+                    }
+                    (None, None) => {
+                        ui.label("Not downloaded yet");
+                    }
+                }
+                if ui.add_enabled(self.app.dir_status.as_deref().map(|s| !s.starts_with("Downloading")).unwrap_or(true), egui::Button::new("Update now")).clicked() {
+                    self.app.update_directory();
+                }
+            });
+        }
+    }
+
     fn select(&mut self, key: ChatKey) {
         if let ChatKey::Contact(pk) = key {
             if self.app.connected() && self.app.selected != Some(key) && self.app.contact(&pk).is_some() {
@@ -558,14 +717,22 @@ impl Gui {
             let text = self.compose.entry(key).or_default();
             let mut send = false;
             ui.horizontal(|ui| {
-                let hint = if is_repeater { "CLI command (log in as admin first), e.g. ver, neighbors, clock" } else { "Type a message…" };
+                let hint = if !self.app.connected() && self.app.can_queue_messages() {
+                    "Reconnecting – messages will be sent when the radio is back"
+                } else if !self.app.connected() {
+                    "Not connected to a radio – click Connect… at the top left to send messages"
+                } else if is_repeater {
+                    "CLI command (log in as admin first), e.g. ver, neighbors, clock"
+                } else {
+                    "Type a message…"
+                };
                 let w = ui.available_width() - 90.0;
-                let r = ui.add_enabled(self.app.connected(), egui::TextEdit::singleline(text).hint_text(hint).desired_width(w).char_limit(limit));
+                let r = ui.add_enabled(self.app.can_queue_messages(), egui::TextEdit::singleline(text).hint_text(hint).desired_width(w).char_limit(limit));
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     send = true;
                     r.request_focus();
                 }
-                if ui.add_enabled(self.app.connected() && !text.trim().is_empty(), egui::Button::new("Send")).clicked() {
+                if ui.add_enabled(self.app.can_queue_messages() && !text.trim().is_empty(), egui::Button::new("Send")).clicked() {
                     send = true;
                 }
             });
@@ -612,7 +779,10 @@ impl Gui {
                     c.insert_str(0, &mention);
                 }
             }
-            Some(MsgAction::Info(id)) => self.info = Some((key, id)),
+            Some(MsgAction::Info(id)) => {
+                self.info = Some((key, id));
+                self.route_sel = 0;
+            }
             Some(MsgAction::Delete(id)) => self.app.delete_message(key, id),
             Some(MsgAction::BlockKey(pk)) => {
                 let name = self.app.name_of(&pk);
@@ -667,6 +837,10 @@ impl Gui {
             }
             if ui.button("Copy public key").clicked() {
                 ui.ctx().copy_text(hex(&pk));
+                ui.close();
+            }
+            if c.kind != proto::ADV_CHAT && ui.add_enabled(on, egui::Button::new("⚙ Manage…")).clicked() {
+                self.open_manage(pk);
                 ui.close();
             }
             if c.kind == proto::ADV_REPEATER || c.kind == proto::ADV_ROOM {
@@ -743,8 +917,15 @@ impl Gui {
         ui.horizontal_wrapped(|ui| {
             if c.kind == proto::ADV_REPEATER || c.kind == proto::ADV_ROOM {
                 match logged {
+                    Some(admin) if !self.app.connected() => {
+                        ui.label(RichText::new(if admin { "Logged in (admin) · offline" } else { "Logged in · offline" }).color(Color32::GRAY))
+                            .on_hover_text("The radio link is down; the login is kept and usable again once it reconnects.");
+                    }
                     Some(admin) => {
                         ui.label(RichText::new(if admin { "✔ Logged in (admin)" } else { "✔ Logged in" }).color(Color32::from_rgb(90, 200, 120)));
+                        if ui.add_enabled(on, egui::Button::new("⚙ Manage…")).on_hover_text("Settings, actions, access list and more for this node").clicked() {
+                            self.open_manage(pk);
+                        }
                         if self.app.passwords.get(&pk).is_some() {
                             ui.label(RichText::new("· password saved").small().color(Color32::GRAY));
                         }
@@ -824,18 +1005,7 @@ impl Gui {
         if let Some(o) = &r.owner {
             ui.label(RichText::new(format!("Owner info: {}", o.replace('\n', " · "))).small());
         }
-        if let Some((total, list, at)) = &r.neighbours {
-            egui::CollapsingHeader::new(format!("Neighbours ({} of {total}, {})", list.len(), util::fmt_time(*at))).id_salt("neigh").default_open(true).show(ui, |ui| {
-                egui::Grid::new("neighgrid").num_columns(3).spacing([16.0, 2.0]).striped(true).show(ui, |ui| {
-                    for n in list {
-                        ui.label(self.app.relay_name(&n.prefix));
-                        ui.label(format!("{:+.1} dB", n.snr));
-                        ui.label(RichText::new(util::ago(util::now().saturating_sub(n.heard_secs_ago as u64))).color(Color32::GRAY));
-                        ui.end_row();
-                    }
-                });
-            });
-        }
+        let neighbours = r.neighbours.clone();
         let table = |ui: &mut egui::Ui, id: &str, title: String, rows: &[(String, String)]| {
             let r = egui::CollapsingHeader::new(title).id_salt(id).default_open(true).show(ui, |ui| {
                 egui::Grid::new(id).num_columns(4).spacing([16.0, 2.0]).show(ui, |ui| {
@@ -860,6 +1030,20 @@ impl Gui {
         }
         if !r.telemetry.is_empty() {
             table(ui, "telem", format!("Telemetry ({})", util::fmt_time(r.telemetry_at)), &r.telemetry);
+        }
+        if let Some((total, list, at)) = neighbours {
+            egui::CollapsingHeader::new(format!("Neighbours ({} of {total}, {})", list.len(), util::fmt_time(at))).id_salt("neigh").default_open(true).show(ui, |ui| {
+                let prefixes: Vec<Vec<u8>> = list.iter().map(|n| n.prefix.clone()).collect();
+                egui::Grid::new("neighgrid").num_columns(3).spacing([16.0, 2.0]).striped(true).show(ui, |ui| {
+                    for n in list {
+                        self.node_name_cell(ui, &n.prefix);
+                        ui.label(format!("{:+.1} dB", n.snr));
+                        ui.label(RichText::new(util::ago(util::now().saturating_sub(n.heard_secs_ago as u64))).color(Color32::GRAY));
+                        ui.end_row();
+                    }
+                });
+                self.directory_hint(ui, &prefixes);
+            });
         }
     }
 
@@ -912,22 +1096,35 @@ impl Gui {
 
     // ------------------------------------------------------------ windows
 
+    /// The radio connected to last time, if any.
+    fn last_target(&self) -> Option<Target> {
+        let last = self.app.settings.get("last")?;
+        if let Some(p) = last.strip_prefix("serial:") {
+            Some(Target::Serial(p.to_string()))
+        } else if let Some(b) = last.strip_prefix("ble:") {
+            let (id, name) = b.split_once('\t').unwrap_or((b, b));
+            Some(Target::Ble { id: id.into(), name: name.into(), pin: self.pin.parse().unwrap_or(0) })
+        } else {
+            None
+        }
+    }
+
     fn connect_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_connect;
         let mut pick: Option<Target> = None;
         egui::Window::new("Connect to radio").open(&mut open).collapsible(false).default_width(420.0).pivot(egui::Align2::CENTER_TOP).default_pos(ctx.content_rect().center_top() + egui::vec2(0.0, 80.0)).show(ctx, |ui| {
-            if let Some(last) = self.app.settings.get("last").map(str::to_string) {
-                let target = if let Some(p) = last.strip_prefix("serial:") {
-                    Some(Target::Serial(p.to_string()))
-                } else if let Some(b) = last.strip_prefix("ble:") {
-                    let (id, name) = b.split_once('\t').unwrap_or((b, b));
-                    Some(Target::Ble { id: id.into(), name: name.into(), pin: self.pin.parse().unwrap_or(0) })
-                } else {
-                    None
-                };
-                if let Some(t) = target {
+            {
+                if let Some(t) = self.last_target() {
                     if ui.button(format!("↻ Reconnect to {}", t.label())).clicked() {
                         pick = Some(t);
+                    }
+                    let mut auto = self.app.settings.get("auto_reconnect") != Some("0");
+                    if ui.checkbox(&mut auto, "Reconnect to the last radio automatically when the app starts").changed() {
+                        self.app.settings.set("auto_reconnect", if auto { "1" } else { "0" });
+                    }
+                    let mut keep = self.app.keep_connected();
+                    if ui.checkbox(&mut keep, "Keep reconnecting if the connection drops").on_hover_text("Retries after 2, 5, 10, 20 and then every 30 seconds until the radio is back or you press Stop or Disconnect.").changed() {
+                        self.app.settings.set("keep_connected", if keep { "1" } else { "0" });
                     }
                     ui.separator();
                 }
@@ -1088,6 +1285,8 @@ impl Gui {
         if ui.checkbox(&mut flash, "Flash the taskbar when a message arrives while the window is in the background").changed() {
             self.app.settings.set("flash", if flash { "1" } else { "0" });
         }
+        ui.add_space(4.0);
+        self.directory_settings(ui);
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if ui.button("Save").clicked() {
@@ -1579,6 +1778,234 @@ impl Gui {
         self.show_about = open;
     }
 
+    /// Routes an incoming message took: named hops, sender's (estimated) location and a map.
+    fn route_section(&mut self, ui: &mut egui::Ui, key: ChatKey, m: &Message) {
+        use crate::route::Confidence;
+        ui.separator();
+        if m.paths.is_empty() {
+            let note = if m.path_len == 0xFF || m.path_len & 63 == 0 {
+                "Received directly (no relays), or by a fixed route that leaves no trail."
+            } else {
+                "Route not captured: the app wasn't connected when the message arrived."
+            };
+            ui.label(RichText::new(note).small().color(Color32::GRAY));
+            return;
+        }
+        ui.strong(if m.paths.len() == 1 { "Route".to_string() } else { format!("Routes ({} heard)", m.paths.len()) });
+        if m.paths.len() > 1 {
+            ui.horizontal_wrapped(|ui| {
+                for (i, p) in m.paths.iter().enumerate() {
+                    let hops = p.hashes.len() / (p.hash_size as usize).max(1);
+                    ui.selectable_value(&mut self.route_sel, i, format!("{}: {hops} hop{} ({:+.1} dB)", i + 1, if hops == 1 { "" } else { "s" }, p.snr));
+                }
+            });
+        }
+        let sel = self.route_sel.min(m.paths.len() - 1);
+        let rv = self.app.route_view(key, m, &m.paths[sel]);
+        let mut prev = rv.sender.or(rv.sender_area.as_ref().map(|a| a.0));
+        let dist = |a: Option<(f64, f64)>, b: Option<(f64, f64)>| match (a, b) {
+            (Some(a), Some(b)) => format!("{:.0} km", crate::directory::distance_km(a.0, a.1, b.0, b.1)),
+            _ => String::new(),
+        };
+        egui::Grid::new("route_hops").num_columns(5).spacing([10.0, 3.0]).striped(true).show(ui, |ui| {
+            ui.label(RichText::new("From").color(Color32::GRAY));
+            ui.label("");
+            ui.label(&rv.sender_name);
+            ui.label(RichText::new(if rv.sender.is_some() { "advertised location" } else { "location not advertised" }).small().color(Color32::GRAY));
+            ui.label("");
+            ui.end_row();
+            for (i, h) in rv.hops.iter().enumerate() {
+                ui.label(RichText::new(format!("{}", i + 1)).color(Color32::GRAY));
+                ui.label(RichText::new(hex(&h.hash)).monospace());
+                let here = h.chosen.as_ref().and_then(|c| c.pos);
+                match &h.chosen {
+                    Some(c) => ui.label(format!("{}{}", c.name, if c.from_directory { " (map)" } else { "" })),
+                    None => ui.label(RichText::new("unknown").color(Color32::GRAY)),
+                };
+                let (txt, col) = match h.confidence {
+                    Confidence::Unique => ("unique".to_string(), Color32::from_rgb(90, 200, 120)),
+                    Confidence::BestFit(n) => (format!("best fit of {n}"), Color32::from_rgb(240, 200, 90)),
+                    Confidence::Guess(n) => (format!("guess, {n} share this hash"), Color32::LIGHT_RED),
+                    Confidence::Unknown => ("no known node".to_string(), Color32::GRAY),
+                };
+                ui.label(RichText::new(txt).small().color(col));
+                ui.label(RichText::new(dist(prev, here)).small().color(Color32::GRAY));
+                if here.is_some() {
+                    prev = here;
+                }
+                ui.end_row();
+            }
+            ui.label(RichText::new("To").color(Color32::GRAY));
+            ui.label("");
+            ui.label("you");
+            ui.label(RichText::new(format!("heard at {:+.1} dB", m.paths[sel].snr)).small().color(Color32::GRAY));
+            ui.label(RichText::new(dist(prev, rv.me)).small().color(Color32::GRAY));
+            ui.end_row();
+        });
+        if let Some((c, r, via)) = &rv.sender_area {
+            ui.label(RichText::new(format!("{} is probably within about {r:.0} km of {via} ({:.3}, {:.3}), the first relay to hear them.", rv.sender_name, c.0, c.1)).small());
+        }
+        if rv.me.is_none() {
+            ui.label(RichText::new("Tip: set your own location (Settings › Node) for better guesses near the end of the route.").small().color(Color32::GRAY));
+        }
+        self.route_map(ui, &rv, (m.id, sel));
+        let mut on = self.app.settings.get("map_tiles") == Some("1");
+        if ui
+            .checkbox(&mut on, "OpenStreetMap background")
+            .on_hover_text("Downloads map images for the area shown from tile.openstreetmap.org (cached for 30 days). OpenStreetMap then knows which area you viewed.")
+            .changed()
+        {
+            self.app.settings.set("map_tiles", if on { "1" } else { "0" });
+        }
+    }
+
+    /// Route map: sender (or estimated area), each located hop and us, in Web Mercator, optionally
+    /// over OpenStreetMap tiles.
+    fn route_map(&mut self, ui: &mut egui::Ui, rv: &crate::app::RouteView, view_key: (u64, usize)) {
+        use crate::tiles::{metres_per_pixel, project, ATTRIBUTION};
+        let mut pts: Vec<(String, (f64, f64), Color32)> = Vec::new();
+        if let Some(s) = rv.sender {
+            pts.push((rv.sender_name.clone(), s, Color32::from_rgb(240, 140, 40)));
+        } else if let Some((c, _, _)) = &rv.sender_area {
+            pts.push((format!("≈ {}", rv.sender_name), *c, Color32::from_rgb(240, 140, 40)));
+        }
+        for h in &rv.hops {
+            if let Some(p) = h.chosen.as_ref().and_then(|c| c.pos) {
+                pts.push((h.chosen.as_ref().unwrap().name.clone(), p, Color32::from_rgb(40, 120, 230)));
+            }
+        }
+        if let Some(me) = rv.me {
+            pts.push(("you".into(), me, Color32::from_rgb(40, 170, 80)));
+        }
+        if pts.len() < 2 {
+            return;
+        }
+        let tiles_on = self.app.settings.get("map_tiles") == Some("1");
+        let size = egui::vec2(ui.available_width().min(460.0), 260.0);
+        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 6.0, ui.visuals().extreme_bg_color);
+        // Fit the points (and the sender area) at the largest zoom that shows them all.
+        let area = rv.sender_area.as_ref().filter(|_| rv.sender.is_none());
+        let world: Vec<(f64, f64)> = pts.iter().map(|(_, (la, lo), _)| project(*la, *lo)).collect();
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for (x, y) in &world {
+            (x0, y0, x1, y1) = (x0.min(*x), y0.min(*y), x1.max(*x), y1.max(*y));
+        }
+        let mid_lat = pts.iter().map(|p| p.1 .0).sum::<f64>() / pts.len() as f64;
+        let fit_zoom = (2..=16u8)
+            .rev()
+            .find(|z| {
+                let n = (1u64 << z) as f64;
+                let pad = area.map(|a| a.1 * 1000.0 / metres_per_pixel(mid_lat, *z)).unwrap_or(0.0);
+                (x1 - x0) * n + 2.0 * pad < rect.width() as f64 - 60.0 && (y1 - y0) * n + 2.0 * pad < rect.height() as f64 - 50.0
+            })
+            .unwrap_or(2);
+        let fit_centre = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+        // The user's own zoom/pan for this message and route, if any (double-click resets it).
+        if resp.double_clicked() || self.map_view.map(|v| (v.0, v.1) != view_key).unwrap_or(false) {
+            self.map_view = None;
+        }
+        let (mut zoom, mut centre, mut acc) = self.map_view.map(|v| (v.2, v.3, v.4)).unwrap_or((fit_zoom, fit_centre, 0.0));
+        let mut changed = false;
+        if resp.dragged() {
+            let d = resp.drag_delta();
+            let n = (1u64 << zoom) as f64;
+            centre = (centre.0 - d.x as f64 / n, centre.1 - d.y as f64 / n);
+            changed = true;
+        }
+        if resp.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                acc += scroll;
+                changed = true;
+                let step = if acc >= 40.0 { 1 } else if acc <= -40.0 { -1 } else { 0 };
+                let new_zoom = (zoom as i32 + step).clamp(2, 18) as u8;
+                if step != 0 {
+                    acc = 0.0;
+                }
+                if new_zoom != zoom {
+                    // Keep the point under the mouse pointer where it is.
+                    if let Some(p) = resp.hover_pos() {
+                        let (dx, dy) = ((p.x - rect.center().x) as f64, (p.y - rect.center().y) as f64);
+                        let (n0, n1) = ((1u64 << zoom) as f64, (1u64 << new_zoom) as f64);
+                        let under = (centre.0 + dx / n0, centre.1 + dy / n0);
+                        centre = (under.0 - dx / n1, under.1 - dy / n1);
+                    }
+                    zoom = new_zoom;
+                }
+            }
+        }
+        if changed {
+            self.map_view = Some((view_key.0, view_key.1, zoom, centre, acc));
+        }
+        let n = (1u64 << zoom) as f64;
+        let (cx, cy) = (centre.0 * n, centre.1 * n); // centre, in zoom-level pixels
+        let to_screen = |(x, y): (f64, f64)| egui::pos2(rect.center().x + (x * n - cx) as f32, rect.center().y + (y * n - cy) as f32);
+        if tiles_on {
+            let (left, top) = (cx - rect.width() as f64 / 2.0, cy - rect.height() as f64 / 2.0);
+            let max = (1u64 << zoom) as i64;
+            let (tx0, ty0) = ((left / 256.0).floor() as i64, (top / 256.0).floor() as i64);
+            let (tx1, ty1) = (((left + rect.width() as f64) / 256.0).floor() as i64, ((top + rect.height() as f64) / 256.0).floor() as i64);
+            for ty in ty0.max(0)..=ty1.min(max - 1) {
+                for tx in tx0..=tx1 {
+                    let wx = tx.rem_euclid(max) as u32;
+                    let r = egui::Rect::from_min_size(
+                        egui::pos2(rect.left() + (tx as f64 * 256.0 - left) as f32, rect.top() + (ty as f64 * 256.0 - top) as f32),
+                        egui::vec2(256.0, 256.0),
+                    );
+                    if let Some(t) = self.tiles.get(ui.ctx(), (zoom, wx, ty as u32)) {
+                        painter.image(t.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                    }
+                }
+            }
+        }
+        let text_col = if tiles_on { Color32::BLACK } else { ui.visuals().text_color() };
+        if let Some((c, r, _)) = area {
+            let radius = (r * 1000.0 / metres_per_pixel(c.0, zoom)) as f32;
+            painter.circle(to_screen(project(c.0, c.1)), radius, Color32::from_rgba_unmultiplied(240, 140, 40, 40), egui::Stroke::new(1.5, Color32::from_rgb(240, 140, 40)));
+        }
+        for w in world.windows(2) {
+            painter.line_segment([to_screen(w[0]), to_screen(w[1])], egui::Stroke::new(2.0, Color32::from_rgb(90, 90, 90)));
+        }
+        for ((label, _, col), w) in pts.iter().zip(&world) {
+            let s = to_screen(*w);
+            painter.circle(s, 5.0, *col, egui::Stroke::new(1.5, Color32::WHITE));
+            let font = egui::FontId::proportional(11.0);
+            let galley = painter.layout_no_wrap(label.clone(), font, text_col);
+            let at = s + egui::vec2(7.0, -7.0 - galley.size().y);
+            if tiles_on {
+                painter.rect_filled(egui::Rect::from_min_size(at, galley.size()).expand(2.0), 3.0, Color32::from_rgba_unmultiplied(255, 255, 255, 200));
+            }
+            painter.galley(at, galley, text_col);
+        }
+        if resp.hovered() {
+            let hint = "scroll: zoom · drag: move · double-click: fit";
+            let t = painter.layout_no_wrap(hint.into(), egui::FontId::proportional(10.0), text_col);
+            let at = rect.left_top() + egui::vec2(6.0, 5.0);
+            if tiles_on {
+                painter.rect_filled(egui::Rect::from_min_size(at, t.size()).expand(2.0), 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 210));
+            }
+            painter.galley(at, t, text_col);
+        }
+        // Scale bar and attribution.
+        // Latitude at the centre of the view (inverse Web Mercator), for the scale bar.
+        let view_lat = (std::f64::consts::PI * (1.0 - 2.0 * centre.1 / 256.0)).sinh().atan().to_degrees();
+        let mpp = metres_per_pixel(view_lat, zoom);
+        let km = [0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0].into_iter().find(|km| km * 1000.0 / mpp > 50.0).unwrap_or(2000.0);
+        let len = (km * 1000.0 / mpp) as f32;
+        let a = rect.left_bottom() + egui::vec2(10.0, -12.0);
+        if tiles_on {
+            painter.rect_filled(egui::Rect::from_min_max(a - egui::vec2(4.0, 8.0), a + egui::vec2(len + 50.0, 8.0)), 3.0, Color32::from_rgba_unmultiplied(255, 255, 255, 200));
+            let t = painter.layout_no_wrap(ATTRIBUTION.into(), egui::FontId::proportional(10.0), Color32::from_gray(40));
+            let at = rect.right_bottom() - t.size() - egui::vec2(4.0, 3.0);
+            painter.rect_filled(egui::Rect::from_min_size(at, t.size()).expand(2.0), 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 210));
+            painter.galley(at, t, Color32::from_gray(40));
+        }
+        painter.line_segment([a, a + egui::vec2(len, 0.0)], egui::Stroke::new(2.0, text_col));
+        painter.text(a + egui::vec2(len + 4.0, 0.0), egui::Align2::LEFT_CENTER, format!("{km} km"), egui::FontId::proportional(10.0), text_col);
+    }
+
     fn info_window(&mut self, ctx: &egui::Context) {
         let Some((key, id)) = self.info else { return };
         let Some(m) = self.app.find_message(key, id).cloned() else {
@@ -1651,6 +2078,9 @@ impl Gui {
             ui.add(egui::Label::new(&m.text).wrap());
             if ui.button("Copy text").clicked() {
                 ui.ctx().copy_text(m.text.clone());
+            }
+            if !m.out {
+                self.route_section(ui, key, &m);
             }
         });
         if !open {
@@ -1848,7 +2278,7 @@ impl eframe::App for Gui {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
         }
-        if self.app.conn != Conn::Disconnected || !self.app.toasts.is_empty() {
+        if self.app.conn != Conn::Disconnected || !self.app.toasts.is_empty() || self.app.reconnect_status().is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
     }
@@ -1888,6 +2318,7 @@ impl eframe::App for Gui {
         self.import_window(&ctx);
         self.info_window(&ctx);
         self.route_window(&ctx);
+        self.manage_window(&ctx);
         self.confirm_window(&ctx);
     }
 }
@@ -1921,7 +2352,12 @@ fn bubble(ui: &mut egui::Ui, m: &Message, mono: bool, show_author: bool, app: &A
             ui.set_max_width(max_w);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                 if show_author && !m.out && !m.author.is_empty() {
-                    ui.label(RichText::new(&m.author).strong().color(name_colour(&m.author)));
+                    // Older room posts stored an unresolved author as its 4-byte key prefix in hex.
+                    let shown = match util::unhex(&m.author).filter(|b| b.len() == 4).and_then(|b| app.resolve(&b, false)) {
+                        Some(r) if r.candidates == 1 => r.name,
+                        _ => m.author.clone(),
+                    };
+                    ui.label(RichText::new(&shown).strong().color(name_colour(&m.author)));
                 }
                 let mut t = RichText::new(&m.text);
                 if mono || m.txt_type == proto::TXT_CLI_DATA {
@@ -1938,6 +2374,9 @@ fn bubble(ui: &mut egui::Ui, m: &Message, mono: bool, show_author: bool, app: &A
                     }
                     if let Some(s) = m.snr {
                         meta += &format!(" · SNR {s:+.1}");
+                    }
+                    if !m.paths.is_empty() {
+                        meta += " · route";
                     }
                 } else {
                     meta += match m.status {
@@ -2079,6 +2518,7 @@ mod tests {
             attempt: 0,
             deadline: None,
             repeats: Vec::new(),
+            paths: Vec::new(),
         };
         let key = ChatKey::Channel([1; 16]);
         let ctx = egui::Context::default();

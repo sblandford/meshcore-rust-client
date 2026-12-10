@@ -252,7 +252,8 @@ pub enum Frame {
     Disabled,
     ContactsStart,
     Contact(Contact),
-    EndOfContacts,
+    /// Most recent `lastmod` among the contacts sent (for incremental sync next time).
+    EndOfContacts(u32),
     SelfInfo(SelfInfo),
     Sent { flood: bool, tag: u32, timeout_ms: u32 },
     Msg(RxMsg),
@@ -387,7 +388,7 @@ pub fn parse(b: &[u8]) -> Option<Frame> {
         RESP_DISABLED => Frame::Disabled,
         RESP_CONTACTS_START => Frame::ContactsStart,
         RESP_CONTACT => Frame::Contact(parse_contact(&mut r)?),
-        RESP_END_OF_CONTACTS => Frame::EndOfContacts,
+        RESP_END_OF_CONTACTS => Frame::EndOfContacts(r.u32().unwrap_or(0)),
         RESP_SELF_INFO => Frame::SelfInfo(SelfInfo {
             adv_type: r.u8()?,
             tx_power: r.u8()? as i8,

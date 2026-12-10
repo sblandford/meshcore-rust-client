@@ -44,6 +44,29 @@ pub struct Message {
     /// Relays heard re-transmitting this (outgoing) message: (relay hash, SNR).
     /// An empty hash means the relay could not be identified.
     pub repeats: Vec<(Vec<u8>, f32)>,
+    /// Routes this (incoming) message was heard by: relay hashes from the sender's side.
+    pub paths: Vec<HeardPath>,
+}
+
+/// One route an incoming message took, from an overheard flood packet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeardPath {
+    /// Relay hashes, sender's side first, `hash_size` bytes each.
+    pub hashes: Vec<u8>,
+    pub hash_size: u8,
+    /// SNR at which our radio heard this copy.
+    pub snr: f32,
+}
+
+/// A route worked out for display: hops, and where the sender probably is.
+pub struct RouteView {
+    pub hops: Vec<crate::route::Hop>,
+    /// Sender's own advertised position, if known.
+    pub sender: Option<(f64, f64)>,
+    pub sender_name: String,
+    /// Estimated sender area when not advertised: (centre, radius km, relay it was based on).
+    pub sender_area: Option<((f64, f64), f64, String)>,
+    pub me: Option<(f64, f64)>,
 }
 
 #[derive(Default)]
@@ -127,11 +150,90 @@ pub struct Remote {
     pub neighbours: Option<(u16, Vec<proto::Neighbour>, u64)>,
     pub owner: Option<String>,
     pub advert_path: Option<String>,
+    /// Remote administration state (settings read over the node's command line, access list…).
+    pub admin: Admin,
+}
+
+/// What a remote command-line job is for.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum CliKind {
+    /// Read a value (`get x`, `ver`, `clock`…): the reply is stored under the job's key.
+    Get,
+    /// Change a value: on success the job's value is stored under its key.
+    Set,
+    /// Do something: the reply is stored as the key's result.
+    Action,
+}
+
+#[derive(Clone, Debug)]
+pub struct CliJob {
+    pub cmd: String,
+    pub key: String,
+    pub kind: CliKind,
+    pub value: Option<String>,
+}
+
+struct CliInflight {
+    job: CliJob,
+    tag: String,
+    sent: Instant,
+    attempts: u8,
+    prefixed: bool,
+    timeout: Duration,
+}
+
+/// Remote administration state for one repeater / room server / sensor.
+#[derive(Default)]
+pub struct Admin {
+    /// Values read from the node, by key (e.g. "name", "tx", "ver").
+    pub values: HashMap<String, String>,
+    /// Latest reply to a change or action, or an error from a read, by key.
+    pub results: HashMap<String, String>,
+    /// Command log: (time, command, reply).
+    pub log: VecDeque<(u64, String, String)>,
+    /// The node doesn't understand reply tags (older firmware): one command at a time, untagged.
+    pub no_prefix: bool,
+    /// Access list: (6-byte key prefix, permissions), time read.
+    pub acl: Option<(Vec<([u8; 6], u8)>, u64)>,
+    /// Sensor settings from `sensor list`.
+    pub sensors: Vec<(String, String)>,
+}
+
+/// Commands that read a value without the `get` keyword.
+const DIRECT_GETS: &[&str] = &["ver", "board", "clock", "power", "powersaving", "gps", "region", "region home", "region default"];
+
+/// Most retries for one remote command (so up to three attempts in all).
+const CLI_RETRIES: u8 = 2;
+
+/// How long to wait for a command-line reply, given the radio's round-trip estimate.
+fn cli_timeout(est_ms: u32) -> Duration {
+    Duration::from_millis((est_ms as u64 * 3 / 2 + 1500).clamp(3000, 40_000))
+}
+
+fn looks_like_error(r: &str) -> bool {
+    let l = r.trim_start_matches('(').to_lowercase();
+    l.starts_with("err") || l.starts_with("??") || l.starts_with("unknown") || l.starts_with("can't") || l == "null"
+}
+
+/// A node identified from a key prefix.
+#[derive(Clone, Debug)]
+pub struct Resolved {
+    pub name: String,
+    pub kind: u8,
+    pub pubkey: [u8; 32],
+    /// How many plausible nodes share the prefix (1 = unambiguous).
+    pub candidates: usize,
+    /// Found in the online directory rather than the contact list.
+    pub from_directory: bool,
+    pub last_advert: u32,
+    pub lat: f32,
+    pub lon: f32,
 }
 
 /// Kinds of binary request sent to repeaters.
 pub const BIN_NEIGHBOURS: u8 = 1;
 pub const BIN_OWNER: u8 = 2;
+pub const BIN_ACL: u8 = 3;
 
 struct TraceReq {
     pk: [u8; 32],
@@ -178,6 +280,10 @@ enum Expect {
     Cli,
     AdvertPath([u8; 32]),
     Binary([u8; 32], u8),
+    /// SELF_INFO right after connecting: also decides how to sync contacts.
+    ConnectSelfInfo,
+    /// A remote command-line message was queued by the radio (its reply gives a time estimate).
+    CliSent([u8; 32]),
 }
 
 struct Cmd {
@@ -221,6 +327,11 @@ pub struct App {
     awaiting_ack: Vec<(ChatKey, u64)>,
     traces: HashMap<u32, TraceReq>,
     binary_pending: HashMap<u32, ([u8; 32], u8)>,
+    cli_queue: HashMap<[u8; 32], VecDeque<CliJob>>,
+    cli_inflight: HashMap<[u8; 32], CliInflight>,
+    cli_counter: u8,
+    /// Tags of recently cancelled commands, so late replies don't spill into the chat.
+    cli_cancelled: HashMap<[u8; 32], VecDeque<String>>,
 
     // optional device settings (None = not reported by this firmware)
     pub autoadd: Option<(u8, u8)>,
@@ -244,6 +355,11 @@ pub struct App {
     pub toasts: VecDeque<(String, Instant)>,
     pub settings: Settings,
     pub passwords: Passwords,
+    /// Optional online node directory (official MeshCore map), if enabled and loaded.
+    pub directory: Option<crate::directory::Directory>,
+    /// Directory download in progress / last error.
+    pub dir_status: Option<String>,
+    dir_job: Option<Arc<std::sync::Mutex<Option<Result<crate::directory::Directory, String>>>>>,
     /// Login attempts awaiting a reply: (password used, remember it on success).
     pending_login: HashMap<[u8; 32], (String, bool)>,
     /// Contacts whose direct messages are dropped.
@@ -253,7 +369,18 @@ pub struct App {
     pub selected: Option<ChatKey>,
     /// Text placed here should be copied to the clipboard by the UI.
     pub clipboard: Option<String>,
+    /// Automatic reconnection after the link dropped: next attempt time and attempt number.
+    reconnect: Option<(Instant, u32)>,
+    /// Messages written while reconnecting, sent when the link is back.
+    outbox: Vec<(ChatKey, u64)>,
+    /// Latest contact `lastmod` received, so reconnects fetch only changed contacts.
+    contacts_since: u32,
+    /// Recently overheard packets (time, SNR, raw bytes), to find the routes of incoming messages.
+    recent_rx: VecDeque<(u64, f32, Vec<u8>)>,
 }
+
+/// Delays between reconnection attempts.
+const RECONNECT_DELAYS: [u64; 5] = [2, 5, 10, 20, 30];
 
 impl App {
     pub fn new(wake: Arc<dyn Fn() + Send + Sync>) -> App {
@@ -266,7 +393,136 @@ impl App {
             .filter_map(|h| util::unhex(h)?.try_into().ok())
             .collect();
         app.blocked_names = app.settings.get("blocked_names").unwrap_or("").split('\n').filter(|n| !n.is_empty()).map(str::to_string).collect();
+        if app.directory_enabled() {
+            app.directory = crate::directory::Directory::load();
+            app.refresh_directory_if_stale();
+        }
         app
+    }
+
+    // ------------------------------------------------------------ online node directory
+
+    pub fn directory_enabled(&self) -> bool {
+        self.settings.get("directory") == Some("1")
+    }
+
+    pub fn set_directory_enabled(&mut self, on: bool) {
+        self.settings.set("directory", if on { "1" } else { "0" });
+        if on {
+            if self.directory.is_none() {
+                self.directory = crate::directory::Directory::load();
+            }
+            self.refresh_directory_if_stale();
+        } else {
+            self.directory = None; // free the memory
+            self.dir_status = None;
+        }
+    }
+
+    fn refresh_directory_if_stale(&mut self) {
+        let stale = self.directory.as_ref().map(|d| now().saturating_sub(d.fetched) > 24 * 3600).unwrap_or(true);
+        if stale {
+            self.update_directory();
+        }
+    }
+
+    /// Download the directory in the background.
+    pub fn update_directory(&mut self) {
+        if self.dir_job.is_some() {
+            return;
+        }
+        let slot = Arc::new(std::sync::Mutex::new(None));
+        let (s2, wake) = (slot.clone(), self.wake.clone());
+        self.dir_status = Some("Downloading the node directory…".into());
+        std::thread::Builder::new()
+            .name("directory".into())
+            .spawn(move || {
+                let r = crate::directory::download();
+                *s2.lock().unwrap() = Some(r);
+                wake();
+            })
+            .expect("spawn directory thread");
+        self.dir_job = Some(slot);
+    }
+
+    fn poll_directory(&mut self) {
+        let Some(slot) = &self.dir_job else { return };
+        let Some(result) = slot.lock().unwrap().take() else { return };
+        self.dir_job = None;
+        match result {
+            Ok(d) => {
+                self.note(format!("Node directory updated: {} nodes", d.nodes.len()));
+                self.dir_status = None;
+                if self.directory_enabled() {
+                    self.directory = Some(d);
+                }
+            }
+            Err(e) => {
+                self.note(format!("Node directory: {e}"));
+                self.dir_status = Some(format!("Update failed: {e}"));
+            }
+        }
+    }
+
+    /// Identify a node from a key prefix: contacts first, then the online directory.
+    /// `relay` prefers repeaters (only they forward packets).
+    pub fn resolve(&self, prefix: &[u8], relay: bool) -> Option<Resolved> {
+        if prefix.is_empty() {
+            return None;
+        }
+        let mut m: Vec<&Contact> = self.contacts.iter().filter(|c| c.pubkey.starts_with(prefix)).collect();
+        if relay && m.iter().any(|c| c.kind == proto::ADV_REPEATER) {
+            m.retain(|c| c.kind == proto::ADV_REPEATER);
+        }
+        m.sort_by_key(|c| (c.kind != proto::ADV_REPEATER, std::cmp::Reverse(c.last_advert)));
+        if let Some(c) = m.first() {
+            return Some(Resolved { name: c.name.clone(), kind: c.kind, pubkey: c.pubkey, candidates: m.len(), from_directory: false, last_advert: c.last_advert, lat: c.lat as f32, lon: c.lon as f32 });
+        }
+        let dir = self.directory.as_ref()?;
+        let mut v: Vec<&crate::directory::DirNode> = dir.matches(prefix).iter().collect();
+        if v.is_empty() {
+            return None;
+        }
+        // Narrow down short (ambiguous) prefixes: repeaters, same radio settings as ours, nearby.
+        if relay && v.iter().any(|n| n.kind == proto::ADV_REPEATER) {
+            v.retain(|n| n.kind == proto::ADV_REPEATER);
+        }
+        if let Some(me) = &self.me {
+            let same = |n: &&crate::directory::DirNode| n.freq_khz != 0 && n.freq_khz.abs_diff(me.freq_khz) <= 25 && n.bw_hz == me.bw_hz && n.sf == me.sf;
+            if v.iter().any(same) {
+                v.retain(same);
+            }
+            if me.lat != 0.0 || me.lon != 0.0 {
+                let dist = |n: &crate::directory::DirNode| crate::directory::distance_km(me.lat, me.lon, n.lat as f64, n.lon as f64);
+                if v.iter().any(|n| dist(n) < 300.0) {
+                    v.retain(|n| dist(n) < 300.0);
+                }
+                v.sort_by(|a, b| dist(a).total_cmp(&dist(b)));
+            } else {
+                v.sort_by_key(|n| std::cmp::Reverse(n.last_advert));
+            }
+        }
+        let n = v[0];
+        Some(Resolved { name: n.name.clone(), kind: n.kind, pubkey: n.pubkey, candidates: v.len(), from_directory: true, last_advert: n.last_advert, lat: n.lat, lon: n.lon })
+    }
+
+    /// Add a node found in the directory to the radio's contacts.
+    pub fn add_from_directory(&mut self, pk: [u8; 32]) {
+        let Some(n) = self.directory.as_ref().and_then(|d| d.get(&pk)).cloned() else { return };
+        let c = Contact {
+            pubkey: n.pubkey,
+            kind: n.kind,
+            flags: 0,
+            out_path_len: proto::OUT_PATH_UNKNOWN,
+            out_path: [0; 64],
+            name: n.name.clone(),
+            last_advert: n.last_advert,
+            lat: n.lat as f64,
+            lon: n.lon as f64,
+            lastmod: 0,
+        };
+        self.push(proto::update_contact(&c), Expect::Label(format!("{} added to contacts", n.name)));
+        self.push(proto::with_key(proto::CMD_GET_CONTACT_BY_KEY, &pk), Expect::OneContact);
     }
 
     fn build(wake: Arc<dyn Fn() + Send + Sync>) -> App {
@@ -296,6 +552,10 @@ impl App {
             awaiting_ack: Vec::new(),
             traces: HashMap::new(),
             binary_pending: HashMap::new(),
+            cli_queue: HashMap::new(),
+            cli_inflight: HashMap::new(),
+            cli_counter: 0,
+            cli_cancelled: HashMap::new(),
             autoadd: None,
             tuning: None,
             default_scope: None,
@@ -312,18 +572,32 @@ impl App {
             toasts: VecDeque::new(),
             settings: Settings::load(),
             passwords: Passwords::load(),
+            directory: None,
+            dir_status: None,
+            dir_job: None,
             pending_login: HashMap::new(),
             blocked_keys: Vec::new(),
             blocked_names: Vec::new(),
             selected: None,
             clipboard: None,
+            reconnect: None,
+            outbox: Vec::new(),
+            contacts_since: 0,
+            recent_rx: VecDeque::new(),
         }
     }
 
     // ------------------------------------------------------------ connection
 
+    /// Connect at the user's request (stops any automatic reconnection; unsent messages are kept).
     pub fn connect(&mut self, t: Target) {
-        self.disconnect();
+        self.reconnect = None;
+        self.close_link();
+        self.open_link(t);
+    }
+
+    fn open_link(&mut self, t: Target) {
+        self.link = None;
         self.link_gen += 1;
         let gen = self.link_gen;
         let tx = self.events_tx.clone();
@@ -338,14 +612,70 @@ impl App {
         self.target = Some(t);
     }
 
+    /// Disconnect at the user's request (also stops automatic reconnection).
     pub fn disconnect(&mut self) {
-        if self.link.take().is_some() {
+        if self.link.is_some() {
             self.note("Disconnected".into());
         }
+        if self.reconnect.take().is_some() {
+            self.note("Stopped reconnecting".into());
+        }
+        self.close_link();
+        self.fail_outbox();
+    }
+
+    /// Close the link deliberately; its late events are ignored (no automatic reconnection).
+    fn close_link(&mut self) {
+        self.link = None;
+        self.link_gen += 1;
+        self.cli_queue.clear();
+        self.cli_inflight.clear();
         self.conn = Conn::Disconnected;
         self.queue.clear();
         self.inflight = None;
         self.syncing = false;
+    }
+
+    pub fn keep_connected(&self) -> bool {
+        self.settings.get("keep_connected") != Some("0")
+    }
+
+    /// (attempt number, seconds until the next attempt or None while it is being tried).
+    pub fn reconnect_status(&self) -> Option<(u32, Option<u64>)> {
+        let (at, n) = self.reconnect?;
+        let wait = at.saturating_duration_since(Instant::now());
+        Some((n + 1, if self.link.is_some() { None } else { Some(wait.as_secs() + 1) }))
+    }
+
+    pub fn reconnect_now(&mut self) {
+        if let Some((_, n)) = self.reconnect {
+            self.reconnect = Some((Instant::now(), n));
+        }
+    }
+
+    /// True while a message written now would be sent once the link is (back) up.
+    pub fn can_queue_messages(&self) -> bool {
+        self.connected() || self.reconnect.is_some() || matches!(self.conn, Conn::Connecting(_))
+    }
+
+    fn fail_outbox(&mut self) {
+        for (k, id) in std::mem::take(&mut self.outbox) {
+            self.set_status(k, id, Status::Failed);
+        }
+    }
+
+    /// Send messages written while the link was down.
+    fn flush_outbox(&mut self) {
+        for (key, id) in std::mem::take(&mut self.outbox) {
+            let Some(m) = self.msg_ref(key, id).cloned() else { continue };
+            match self.frame_for(key, &m.text, m.ts, m.txt_type) {
+                Some(f) => {
+                    let expect = if matches!(key, ChatKey::Channel(_)) { Expect::ChannelMsg(key, id) } else { Expect::Dm(key, id) };
+                    self.push(f, expect);
+                }
+                None => self.set_status(key, id, Status::Failed),
+            }
+        }
     }
 
     pub fn connected(&self) -> bool {
@@ -354,15 +684,18 @@ impl App {
 
     fn on_connected(&mut self) {
         self.conn = Conn::Connected;
-        self.note("Link up, querying device".into());
-        self.contacts.clear();
-        self.channels.clear();
+        if let Some((_, n)) = self.reconnect.take() {
+            self.note(format!("Reconnected (attempt {})", n + 1));
+            self.toast("Reconnected to the radio".into());
+        } else {
+            self.note("Link up, querying device".into());
+        }
         self.push(proto::device_query(), Expect::DeviceInfo);
-        self.push(proto::app_start(), Expect::SelfInfo);
+        self.push(proto::app_start(), Expect::ConnectSelfInfo);
         self.push(proto::set_time(now() as u32), Expect::Quiet);
         self.push(proto::simple(proto::CMD_GET_BATT_AND_STORAGE), Expect::Batt);
-        self.push(proto::get_contacts(0), Expect::Contacts);
-        // channels are requested once DEVICE_INFO tells us how many there are
+        // Channels are requested once DEVICE_INFO says how many there are; contacts once
+        // SELF_INFO says whether this is the same radio as before.
     }
 
     // ------------------------------------------------------------ command queue
@@ -413,22 +746,39 @@ impl App {
                 LinkEvent::Connected => self.on_connected(),
                 LinkEvent::Frame(f) => self.on_frame(&f),
                 LinkEvent::Closed(err) => {
+                    let was_up = self.conn == Conn::Connected;
                     self.link = None;
+                    if self.keep_connected() && self.target.is_some() {
+                        let n = self.reconnect.map(|(_, n)| n + 1).unwrap_or(0);
+                        let delay = RECONNECT_DELAYS[(n as usize).min(RECONNECT_DELAYS.len() - 1)];
+                        self.reconnect = Some((Instant::now() + Duration::from_secs(delay), n));
+                        if n > 0 && !was_up {
+                            self.note(format!("Reconnect attempt {n} failed: {}", err.as_deref().unwrap_or("closed")));
+                        }
+                    }
+                    self.cli_queue.clear();
+                    self.cli_inflight.clear();
                     self.conn = Conn::Disconnected;
                     self.queue.clear();
                     self.inflight = None;
                     self.syncing = false;
-                    match err {
-                        Some(e) => {
-                            self.note(format!("Connection closed: {e}"));
-                            self.toast(format!("Connection lost: {e}"));
-                        }
-                        None => self.note("Connection closed".into()),
+                    if was_up || self.reconnect.map(|(_, n)| n == 0).unwrap_or(true) {
+                        let why = err.as_deref().unwrap_or("closed");
+                        self.note(format!("Connection closed: {why}"));
+                        let more = if self.reconnect.is_some() { " – reconnecting" } else { "" };
+                        self.toast(format!("Connection lost: {why}{more}"));
                     }
                 }
             }
         }
+        if let (Some((at, _)), None, Some(t)) = (self.reconnect, &self.link, self.target.clone()) {
+            if Instant::now() >= at {
+                self.open_link(t);
+            }
+        }
         self.check_acks();
+        self.pump_cli();
+        self.poll_directory();
         if self.connected() && self.last_poll.elapsed() > Duration::from_secs(60) {
             self.last_poll = Instant::now();
             self.push(proto::simple(proto::CMD_GET_BATT_AND_STORAGE), Expect::Batt);
@@ -505,6 +855,24 @@ impl App {
                 self.push(proto::simple(proto::CMD_SYNC_NEXT_MESSAGE), Expect::Sync);
                 self.device = Some(d);
             }
+            (Expect::ConnectSelfInfo, Frame::SelfInfo(s)) => {
+                let same = self.me.as_ref().map(|m| m.pubkey) == Some(s.pubkey) && !self.contacts.is_empty();
+                if !same {
+                    // A different radio (or first connection): start from scratch.
+                    self.contacts.clear();
+                    self.remotes.clear();
+                    self.discovered.clear();
+                    self.contacts_since = 0;
+                    self.fail_outbox();
+                }
+                let since = if same { self.contacts_since } else { 0 };
+                // Contacts go first so that synced messages can be attributed to them.
+                self.queue.push_front(Cmd { frame: proto::get_contacts(since), expect: Expect::Contacts });
+                self.on_reply(Expect::SelfInfo, Frame::SelfInfo(s));
+                if same {
+                    self.flush_outbox();
+                }
+            }
             (Expect::SelfInfo, Frame::SelfInfo(s)) => {
                 if self.me.as_ref().map(|m| m.pubkey) != Some(s.pubkey) {
                     let (store, hist, next) = Store::open(&s.pubkey);
@@ -520,8 +888,9 @@ impl App {
                 self.push(proto::app_start(), Expect::SelfInfo);
             }
             (Expect::Label(l), Frame::Ok) => self.toast(format!("{l}: done")),
-            (Expect::Contacts, Frame::EndOfContacts) => {
-                self.note(format!("{} contacts loaded", self.contacts.len()));
+            (Expect::Contacts, Frame::EndOfContacts(latest)) => {
+                self.contacts_since = self.contacts_since.max(latest);
+                self.note(format!("{} contacts", self.contacts.len()));
             }
             (Expect::OneContact, Frame::Contact(c)) => self.upsert_contact(c),
             (Expect::Channel(i), Frame::ChannelInfo { idx, name, secret }) => {
@@ -600,9 +969,20 @@ impl App {
                 let route = if path.is_empty() { "direct (no relays)".to_string() } else { self.describe_route(&path, hash_size) };
                 self.remote(pk).advert_path = Some(format!("{route}, heard {}", util::ago(ts as u64)));
             }
+            (Expect::CliSent(pk), Frame::Sent { timeout_ms, .. }) => {
+                // The radio estimates the round trip for this route; the node waits ~0.6 s before replying.
+                if let Some(f) = self.cli_inflight.get_mut(&pk) {
+                    f.sent = Instant::now();
+                    f.timeout = cli_timeout(timeout_ms);
+                }
+            }
             (Expect::Binary(pk, kind), Frame::Sent { tag, .. }) => {
                 self.binary_pending.insert(tag, (pk, kind));
-                self.remote(pk).busy = Some(if kind == BIN_NEIGHBOURS { "Requesting neighbours…" } else { "Requesting owner info…" });
+                self.remote(pk).busy = Some(match kind {
+                    BIN_NEIGHBOURS => "Requesting neighbours…",
+                    BIN_ACL => "Requesting access list…",
+                    _ => "Requesting owner info…",
+                });
             }
             (Expect::Export(label), Frame::ExportContact(b)) => {
                 self.clipboard = Some(format!("meshcore://{}", hex(&b)));
@@ -630,6 +1010,12 @@ impl App {
             // Optional settings and look-ups: older firmware simply doesn't support them.
             Expect::AutoAdd | Expect::Tuning | Expect::Scope | Expect::CustomVars | Expect::RepeatFreqs | Expect::DeviceTime | Expect::OneContact | Expect::DeviceRefresh => {}
             Expect::AdvertPath(pk) => self.remote(pk).advert_path = None,
+            Expect::CliSent(pk) => {
+                // The radio couldn't send it (e.g. busy): retry straight away.
+                if let Some(f) = self.cli_inflight.get_mut(&pk) {
+                    f.timeout = Duration::ZERO;
+                }
+            }
             Expect::Cli => self.toast(format!("Command failed: {why} (the local console needs firmware v1.18 or later)")),
             Expect::Login(pk) | Expect::Remote(pk, _) | Expect::Trace(pk) | Expect::Binary(pk, _) => {
                 self.pending_login.remove(&pk);
@@ -678,7 +1064,10 @@ impl App {
                 if let Some((pk, kind)) = self.binary_pending.remove(&tag) {
                     let r = self.remote(pk);
                     r.busy = None;
-                    if kind == BIN_NEIGHBOURS {
+                    if kind == BIN_ACL {
+                        let list = data.chunks_exact(7).map(|e| (e[..6].try_into().unwrap(), e[6])).collect();
+                        r.admin.acl = Some((list, now()));
+                    } else if kind == BIN_NEIGHBOURS {
                         match proto::decode_neighbours(&data, 4) {
                             Some((total, list)) => r.neighbours = Some((total, list, now())),
                             None => self.toast("Could not decode the neighbour list".into()),
@@ -776,6 +1165,11 @@ impl App {
             }
             Frame::LogRx { snr, rssi, raw } => {
                 self.match_repeat(&raw, snr);
+                self.match_incoming(&raw, snr);
+                self.recent_rx.push_back((now(), snr, raw.clone()));
+                while self.recent_rx.len() > 400 || self.recent_rx.front().map(|r| now().saturating_sub(r.0) > 600).unwrap_or(false) {
+                    self.recent_rx.pop_front();
+                }
                 let text = format!("SNR {snr:+.1} dB  RSSI {rssi} dBm  {}  {}", describe_packet(&raw), hex(&raw));
                 if self.rx_log.len() >= 500 {
                     self.rx_log.pop_front();
@@ -805,11 +1199,21 @@ impl App {
             };
             let author = match m.author {
                 Some(a) if self.me.as_ref().map(|me| me.pubkey[..4] == a).unwrap_or(false) => "me".to_string(),
-                Some(a) => self.contacts.iter().find(|c| c.pubkey[..4] == a).map(|c| c.name.clone()).unwrap_or_else(|| hex(&a)),
+                // Room posts name their author by a 4-byte key prefix: contacts, then the node directory.
+                Some(a) => match self.resolve(&a, false) {
+                    Some(r) if r.candidates == 1 => r.name,
+                    Some(r) => format!("{}?", r.name),
+                    None => hex(&a),
+                },
                 None => String::new(),
             };
             (ChatKey::Contact(pk), author)
         };
+        if let ChatKey::Contact(pk) = key {
+            if self.take_cli_reply(pk, m.txt_type, &m.text) {
+                return; // a reply to the admin panel, not a chat message
+            }
+        }
         let (author, text) = if m.channel.is_some() {
             match m.text.split_once(": ") {
                 Some((a, t)) if a.len() <= 32 => (a.to_string(), t.to_string()),
@@ -849,6 +1253,7 @@ impl App {
             attempt: 0,
             deadline: None,
             repeats: Vec::new(),
+            paths: Vec::new(),
         };
         self.next_id += 1;
         if let Some(s) = &mut self.store {
@@ -860,6 +1265,127 @@ impl App {
             chat.unread += 1;
         }
         self.attention = true;
+        // Copies overheard before the message was fetched from the radio.
+        let heard: Vec<(f32, Vec<u8>)> = self.recent_rx.iter().map(|(_, s, r)| (*s, r.clone())).collect();
+        for (snr, raw) in heard {
+            self.match_incoming(&raw, snr);
+        }
+    }
+
+    /// Attach the route of an overheard flood packet to the incoming message it carried.
+    fn match_incoming(&mut self, raw: &[u8], snr: f32) {
+        let Some(p) = proto::parse_raw(raw) else { return };
+        if !matches!(raw[0] & 3, 0 | 1) {
+            return; // only flood packets record the route they took
+        }
+        let path = HeardPath { hashes: p.path.to_vec(), hash_size: p.hash_size as u8, snr };
+        let t = now();
+        let Some(my_hash) = self.me.as_ref().map(|m| m.pubkey[0]) else { return };
+        let target = match p.payload_type {
+            proto::PAYLOAD_GRP_TXT => {
+                let found = self.channels.iter().find_map(|ch| proto::decrypt_group_text(p.payload, &ch.secret).map(|r| (ch.secret, r)));
+                let Some((secret, (ts, text))) = found else { return };
+                let key = ChatKey::Channel(secret);
+                let id = self.chats.get(&key).and_then(|c| {
+                    c.msgs.iter().rev().take(200).find(|m| {
+                        let full = if m.author.is_empty() { m.text.clone() } else { format!("{}: {}", m.author, m.text) };
+                        !m.out && m.ts == ts && full == text
+                    })
+                });
+                id.map(|m| (key, m.id))
+            }
+            proto::PAYLOAD_TXT_MSG if p.payload.len() >= 2 && p.payload[0] == my_hash => {
+                // Can't be decrypted: attribute to the latest message from a sender with this hash.
+                let src = p.payload[1];
+                self.chats
+                    .iter()
+                    .filter(|(k, _)| matches!(k, ChatKey::Contact(pk) if pk[0] == src))
+                    .filter_map(|(k, c)| c.msgs.iter().rev().find(|m| !m.out && t.saturating_sub(m.recv) < 120).map(|m| (*k, m.id, m.recv)))
+                    .max_by_key(|x| x.2)
+                    .map(|(k, id, _)| (k, id))
+            }
+            _ => None,
+        };
+        let Some((key, id)) = target else { return };
+        let Some(m) = self.msg_mut(key, id) else { return };
+        if m.paths.iter().any(|q| q.hashes == path.hashes) {
+            return;
+        }
+        m.paths.push(path.clone());
+        if let Some(st) = &mut self.store {
+            st.add_path(id, &path);
+        }
+    }
+
+    /// Nodes that could own a relay hash: contacts and directory entries, preferring repeaters on
+    /// our radio settings.
+    fn hop_candidates(&self, hash: &[u8]) -> Vec<crate::route::Candidate> {
+        use crate::route::Candidate;
+        let pos = |la: f64, lo: f64| if la != 0.0 || lo != 0.0 { Some((la, lo)) } else { None };
+        let mut v: Vec<(u8, Candidate)> = self
+            .contacts
+            .iter()
+            .filter(|c| c.pubkey.starts_with(hash))
+            .map(|c| (c.kind, Candidate { name: c.name.clone(), pubkey: c.pubkey, pos: pos(c.lat, c.lon), from_directory: false }))
+            .collect();
+        if let Some(dir) = &self.directory {
+            let mut d: Vec<&crate::directory::DirNode> = dir.matches(hash).iter().filter(|n| !v.iter().any(|(_, c)| c.pubkey == n.pubkey)).collect();
+            if let Some(me) = &self.me {
+                let same = |n: &&crate::directory::DirNode| n.freq_khz != 0 && n.freq_khz.abs_diff(me.freq_khz) <= 25 && n.bw_hz == me.bw_hz && n.sf == me.sf;
+                if d.iter().any(same) {
+                    d.retain(same);
+                }
+            }
+            // Keep plausible relays: near us (if we know where we are) and heard recently.
+            if let Some(me) = self.me.as_ref().filter(|m| m.lat != 0.0 || m.lon != 0.0) {
+                let near = |n: &&crate::directory::DirNode| (n.lat != 0.0 || n.lon != 0.0) && crate::directory::distance_km(me.lat, me.lon, n.lat as f64, n.lon as f64) < 300.0;
+                if d.iter().any(near) {
+                    d.retain(near);
+                }
+            }
+            let recent = |n: &&crate::directory::DirNode| now().saturating_sub(n.last_advert as u64) < 30 * 86_400;
+            if d.iter().any(recent) {
+                d.retain(recent);
+            }
+            v.extend(d.into_iter().map(|n| (n.kind, Candidate { name: n.name.clone(), pubkey: n.pubkey, pos: pos(n.lat as f64, n.lon as f64), from_directory: true })));
+        }
+        if v.iter().any(|(k, _)| *k == proto::ADV_REPEATER) {
+            v.retain(|(k, _)| *k == proto::ADV_REPEATER);
+        }
+        v.into_iter().map(|(_, c)| c).collect()
+    }
+
+    /// Name the hops of a route, resolving shared hashes geographically.
+    pub fn route_hops(&self, p: &HeardPath, sender: Option<(f64, f64)>) -> Vec<crate::route::Hop> {
+        let me = self.me.as_ref().filter(|s| s.lat != 0.0 || s.lon != 0.0).map(|s| (s.lat, s.lon));
+        let sz = (p.hash_size as usize).max(1);
+        let hashes: Vec<Vec<u8>> = p.hashes.chunks(sz).map(|h| h.to_vec()).collect();
+        let cands = hashes.iter().map(|h| self.hop_candidates(h)).collect();
+        crate::route::solve(&hashes, cands, sender, me)
+    }
+
+    /// Work out a route: named hops (conflicts resolved geographically) and the sender's area.
+    pub fn route_view(&self, key: ChatKey, m: &Message, p: &HeardPath) -> RouteView {
+        let pos = |la: f64, lo: f64| if la != 0.0 || lo != 0.0 { Some((la, lo)) } else { None };
+        // The packet's sender: the contact (room posts are re-sent by the room server itself),
+        // or for channels, a contact with the author's name.
+        let sender_contact = match key {
+            ChatKey::Contact(pk) => self.contact(&pk),
+            ChatKey::Channel(_) => self.contact_by_name(&m.author),
+        };
+        let sender = sender_contact.and_then(|c| pos(c.lat, c.lon));
+        let sender_name = match key {
+            ChatKey::Contact(pk) => self.name_of(&pk),
+            ChatKey::Channel(_) => if m.author.is_empty() { "sender".into() } else { m.author.clone() },
+        };
+        let me = self.me.as_ref().and_then(|s| pos(s.lat, s.lon));
+        let hops = self.route_hops(p, sender);
+        let sender_area = if sender.is_some() {
+            None
+        } else {
+            hops.first().and_then(|h| h.chosen.as_ref()).and_then(|c| c.pos.map(|pp| (pp, crate::route::SENDER_RANGE_KM, c.name.clone())))
+        };
+        RouteView { hops, sender, sender_name, sender_area, me }
     }
 
     // ------------------------------------------------------------ delivery tracking
@@ -903,21 +1429,31 @@ impl App {
 
     // ------------------------------------------------------------ user actions
 
+    /// The radio command that sends `text` to a chat.
+    fn frame_for(&self, key: ChatKey, text: &str, ts: u32, txt_type: u8) -> Option<Vec<u8>> {
+        match key {
+            ChatKey::Channel(secret) => self.channels.iter().find(|c| c.secret == secret).map(|ch| proto::send_channel_txt(ch.idx, ts, text)),
+            ChatKey::Contact(pk) => Some(proto::send_txt(txt_type, 0, ts, &pk, text)),
+        }
+    }
+
     pub fn send_text(&mut self, key: ChatKey, text: &str) {
         let text = text.trim();
-        if text.is_empty() || !self.connected() {
+        if text.is_empty() || !self.can_queue_messages() {
             return;
         }
         let ts = now() as u32;
-        let (frame, txt_type) = match key {
-            ChatKey::Channel(secret) => {
-                let Some(ch) = self.channels.iter().find(|c| c.secret == secret) else { return };
-                (proto::send_channel_txt(ch.idx, ts, text), proto::TXT_PLAIN)
+        let txt_type = match key {
+            ChatKey::Contact(pk) if self.contact(&pk).map(|c| c.kind == proto::ADV_REPEATER).unwrap_or(false) => proto::TXT_CLI_DATA,
+            _ => proto::TXT_PLAIN,
+        };
+        let frame = if self.connected() {
+            match self.frame_for(key, text, ts, txt_type) {
+                Some(f) => Some(f),
+                None => return,
             }
-            ChatKey::Contact(pk) => {
-                let t = if self.contact(&pk).map(|c| c.kind == proto::ADV_REPEATER).unwrap_or(false) { proto::TXT_CLI_DATA } else { proto::TXT_PLAIN };
-                (proto::send_txt(t, 0, ts, &pk, text), t)
-            }
+        } else {
+            None // reconnecting: held in the outbox
         };
         let author = self.me.as_ref().map(|m| m.name.clone()).unwrap_or_default();
         let msg = Message {
@@ -935,6 +1471,7 @@ impl App {
             attempt: 0,
             deadline: None,
             repeats: Vec::new(),
+            paths: Vec::new(),
         };
         let id = msg.id;
         self.next_id += 1;
@@ -943,7 +1480,10 @@ impl App {
         }
         self.chats.entry(key).or_default().msgs.push(msg);
         let expect = if matches!(key, ChatKey::Channel(_)) { Expect::ChannelMsg(key, id) } else { Expect::Dm(key, id) };
-        self.push(frame, expect);
+        match frame {
+            Some(f) => self.push(f, expect),
+            None => self.outbox.push((key, id)),
+        }
     }
 
     pub fn advert(&mut self, flood: bool) {
@@ -1095,6 +1635,182 @@ impl App {
         Ok(())
     }
 
+    // ------------------------------------------------------------ remote administration
+
+    /// Queue a command for a node's command line (requires an admin login).
+    pub fn admin_send(&mut self, pk: [u8; 32], kind: CliKind, key: &str, cmd: &str, value: Option<String>) {
+        self.cli_queue.entry(pk).or_default().push_back(CliJob { cmd: cmd.to_string(), key: key.to_string(), kind, value });
+    }
+
+    /// Read a setting (`get <key>`, or the bare command for e.g. `ver`, `clock`).
+    pub fn admin_get(&mut self, pk: [u8; 32], key: &str) {
+        let cmd = if DIRECT_GETS.contains(&key) || key.starts_with("sensor ") { key.to_string() } else { format!("get {key}") };
+        self.admin_send(pk, CliKind::Get, key, &cmd, None);
+    }
+
+    /// Change a setting (`set <key> <value>`; `password <value>` for the admin password).
+    pub fn admin_set(&mut self, pk: [u8; 32], key: &str, value: &str) {
+        let cmd = match key {
+            "password" => format!("password {value}"),
+            k if k.starts_with("sensor ") => format!("sensor set {} {value}", &k[7..]),
+            _ => format!("set {key} {value}"),
+        };
+        self.admin_send(pk, CliKind::Set, key, &cmd, Some(value.to_string()));
+    }
+
+    pub fn admin_action(&mut self, pk: [u8; 32], key: &str, cmd: &str) {
+        self.admin_send(pk, CliKind::Action, key, cmd, None);
+    }
+
+    /// Commands queued or awaiting a reply for this node.
+    pub fn admin_pending(&self, pk: &[u8; 32]) -> usize {
+        self.cli_queue.get(pk).map(|q| q.len()).unwrap_or(0) + self.cli_inflight.contains_key(pk) as usize
+    }
+
+    /// The command currently awaiting a reply, if any, and which retry it is (0 = first try).
+    pub fn admin_current(&self, pk: &[u8; 32]) -> Option<(&str, u8)> {
+        self.cli_inflight.get(pk).map(|f| (f.job.cmd.as_str(), f.attempts))
+    }
+
+    /// Cancel every queued and in-flight command for this node, immediately.
+    pub fn admin_cancel(&mut self, pk: [u8; 32]) {
+        self.cli_queue.remove(&pk);
+        if let Some(f) = self.cli_inflight.remove(&pk) {
+            let tags = self.cli_cancelled.entry(pk).or_default();
+            tags.push_back(f.tag);
+            while tags.len() > 8 {
+                tags.pop_front();
+            }
+            self.remote(pk).admin.log.push_back((now(), f.job.cmd, "(cancelled)".into()));
+        }
+    }
+
+    pub fn request_acl(&mut self, pk: [u8; 32]) {
+        let r = util::rand_u32().to_le_bytes();
+        self.push(proto::binary_req(&pk, &[0x05, 0, 0, r[0], r[1], r[2], r[3]]), Expect::Binary(pk, BIN_ACL));
+    }
+
+    fn pump_cli(&mut self) {
+        if !self.connected() {
+            return;
+        }
+        let expired: Vec<[u8; 32]> = self.cli_inflight.iter().filter(|(_, f)| f.sent.elapsed() > f.timeout).map(|(pk, _)| *pk).collect();
+        for pk in expired {
+            let f = self.cli_inflight.remove(&pk).unwrap();
+            if f.attempts < CLI_RETRIES {
+                self.send_cli(pk, f.job, f.attempts + 1);
+            } else {
+                let a = &mut self.remote(pk).admin;
+                a.results.insert(f.job.key.clone(), "no reply (timed out)".into());
+                a.log.push_back((now(), f.job.cmd, "no reply (timed out)".into()));
+            }
+        }
+        let ready: Vec<[u8; 32]> = self.cli_queue.iter().filter(|(pk, q)| !q.is_empty() && !self.cli_inflight.contains_key(*pk)).map(|(pk, _)| *pk).collect();
+        for pk in ready {
+            if let Some(job) = self.cli_queue.get_mut(&pk).and_then(|q| q.pop_front()) {
+                self.send_cli(pk, job, 0);
+            }
+        }
+    }
+
+    fn send_cli(&mut self, pk: [u8; 32], job: CliJob, attempts: u8) {
+        self.cli_counter = self.cli_counter.wrapping_add(1);
+        let tag = format!("{:02x}", self.cli_counter);
+        let prefixed = !self.remote(pk).admin.no_prefix;
+        let text = if prefixed { format!("{tag}|{}", job.cmd) } else { job.cmd.clone() };
+        // Until the radio reports its round-trip estimate (RESP_SENT), allow for it being busy.
+        let timeout = Duration::from_secs(20);
+        self.push(proto::send_txt(proto::TXT_CLI_DATA, attempts, now() as u32, &pk, &text), Expect::CliSent(pk));
+        self.cli_inflight.insert(pk, CliInflight { job, tag, sent: Instant::now(), attempts, prefixed, timeout });
+    }
+
+    /// If `text` answers the admin command in flight for `pk`, handle it and return true.
+    fn take_cli_reply(&mut self, pk: [u8; 32], txt_type: u8, text: &str) -> bool {
+        // A late reply to a cancelled command: file it in the log, not the chat.
+        if let Some((tag, rest)) = text.split_once('|').filter(|(t, _)| t.len() == 2) {
+            let late = self.cli_cancelled.get(&pk).map(|v| v.iter().any(|t| t == tag)).unwrap_or(false);
+            if late && self.cli_inflight.get(&pk).map(|f| f.tag != tag).unwrap_or(true) {
+                self.cli_cancelled.get_mut(&pk).unwrap().retain(|t| t != tag);
+                self.remote(pk).admin.log.push_back((now(), "(late reply to a cancelled command)".into(), rest.trim().to_string()));
+                return true;
+            }
+        }
+        let Some(f) = self.cli_inflight.get(&pk) else { return false };
+        let reply = if f.prefixed {
+            match text.strip_prefix(&format!("{}|", f.tag)) {
+                Some(rest) => rest.to_string(),
+                None if txt_type == proto::TXT_CLI_DATA && text.as_bytes().get(2) != Some(&b'|') && text.starts_with("Unknown command") => {
+                    // Older firmware: it didn't understand the tag. Resend untagged from now on.
+                    let f = self.cli_inflight.remove(&pk).unwrap();
+                    self.remote(pk).admin.no_prefix = true;
+                    self.cli_queue.entry(pk).or_default().push_front(f.job);
+                    return true;
+                }
+                None => return false, // e.g. a reply to a command typed in the chat console
+            }
+        } else if txt_type == proto::TXT_CLI_DATA {
+            text.to_string()
+        } else {
+            return false;
+        };
+        let f = self.cli_inflight.remove(&pk).unwrap();
+        self.apply_cli_reply(pk, f.job, reply.trim().to_string());
+        true
+    }
+
+    fn apply_cli_reply(&mut self, pk: [u8; 32], job: CliJob, reply: String) {
+        let mut next_page = None;
+        let a = &mut self.remote(pk).admin;
+        a.log.push_back((now(), job.cmd.clone(), reply.clone()));
+        while a.log.len() > 300 {
+            a.log.pop_front();
+        }
+        let err = looks_like_error(&reply);
+        match job.kind {
+            CliKind::Get if err => {
+                a.results.insert(job.key, reply);
+            }
+            CliKind::Get if job.key == "sensor list" => {
+                if job.cmd == "sensor list" {
+                    a.sensors.clear();
+                }
+                for line in reply.lines().skip(1) {
+                    if let Some(n) = line.strip_prefix("... next:") {
+                        next_page = n.trim().parse::<u32>().ok();
+                    } else if let Some((k, v)) = line.split_once('=') {
+                        a.sensors.push((k.trim().to_string(), v.trim().to_string()));
+                    }
+                }
+                a.results.remove(&job.key);
+            }
+            CliKind::Get => {
+                let mut v = reply.strip_prefix('>').map(str::trim).unwrap_or(&reply).to_string();
+                // "home is gb-brent", "default scope is <null>"
+                for p in ["home is ", "default scope is "] {
+                    if let Some(rest) = v.trim().strip_prefix(p) {
+                        v = if matches!(rest.trim(), "<null>" | "*") { "none".into() } else { rest.trim().to_string() };
+                    }
+                }
+                a.values.insert(job.key.clone(), v);
+                a.results.remove(&job.key);
+            }
+            CliKind::Set => {
+                if !err {
+                    if let Some(v) = job.value {
+                        a.values.insert(job.key.clone(), v);
+                    }
+                }
+                a.results.insert(job.key, reply);
+            }
+            CliKind::Action => {
+                a.results.insert(job.key, reply);
+            }
+        }
+        if let Some(n) = next_page {
+            self.admin_send(pk, CliKind::Get, "sensor list", &format!("sensor list {n}"), None);
+        }
+    }
+
     pub fn request_neighbours(&mut self, pk: [u8; 32]) {
         self.push(proto::neighbours_req(&pk, 20), Expect::Binary(pk, BIN_NEIGHBOURS));
     }
@@ -1138,11 +1854,9 @@ impl App {
         if hash.is_empty() {
             return "unknown relay".into();
         }
-        let mut m: Vec<&Contact> = self.contacts.iter().filter(|c| c.pubkey.starts_with(hash)).collect();
-        m.sort_by_key(|c| (c.kind != proto::ADV_REPEATER, std::cmp::Reverse(c.last_advert)));
-        match m.first() {
-            Some(c) if m.len() == 1 => format!("{} ({})", c.name, hex(hash)),
-            Some(c) => format!("{}? ({})", c.name, hex(hash)),
+        match self.resolve(hash, true) {
+            Some(r) if r.candidates == 1 => format!("{} ({})", r.name, hex(hash)),
+            Some(r) => format!("{}? ({})", r.name, hex(hash)),
             None => hex(hash),
         }
     }
@@ -1320,7 +2034,12 @@ impl App {
         }
         self.push(proto::simple(proto::CMD_GET_BATT_AND_STORAGE), Expect::Batt);
     }
+    /// Reload the whole contact list (also drops contacts deleted while disconnected).
     pub fn refresh_contacts(&mut self) {
+        if self.connected() {
+            self.contacts.clear();
+            self.contacts_since = 0;
+        }
         self.push(proto::get_contacts(0), Expect::Contacts);
     }
 
@@ -1405,6 +2124,9 @@ impl App {
     // ------------------------------------------------------------ helpers
 
     pub fn note(&mut self, text: String) {
+        if std::env::var_os("MC_DEBUG_LOG").is_some() {
+            eprintln!("{}  {text}", util::fmt_clock(now()));
+        }
         if self.log.len() >= 300 {
             self.log.pop_front();
         }
@@ -1428,7 +2150,14 @@ impl App {
     }
 
     pub fn name_of(&self, pk: &[u8; 32]) -> String {
-        self.contact(pk).map(|c| c.name.clone()).unwrap_or_else(|| format!("Unknown {}", hex(&pk[..6])))
+        if let Some(c) = self.contact(pk) {
+            return c.name.clone();
+        }
+        // Unknown senders are only known by a 6-byte prefix; the directory may know them.
+        match self.resolve(&pk[..6], false) {
+            Some(r) if r.candidates == 1 => format!("{} (not a contact)", r.name),
+            _ => format!("Unknown {}", hex(&pk[..6])),
+        }
     }
 
     pub fn chat_title(&self, key: &ChatKey) -> String {
@@ -1555,6 +2284,7 @@ mod tests {
             attempt: 0,
             deadline: None,
             repeats: Vec::new(),
+            paths: Vec::new(),
         };
         app.chats.entry(key).or_default().msgs.push(m);
         id
@@ -1564,6 +2294,246 @@ mod tests {
         let mut f = vec![proto::PUSH_LOG_RX_DATA, 24, (-80i8) as u8];
         f.extend(raw);
         app.on_frame(&f);
+    }
+
+    fn repeater(app: &mut App, pk: [u8; 32]) {
+        app.contacts.push(Contact {
+            pubkey: pk,
+            kind: proto::ADV_REPEATER,
+            flags: 0,
+            out_path_len: 0,
+            out_path: [0; 64],
+            name: "Hilltop".into(),
+            last_advert: 0,
+            lat: 0.0,
+            lon: 0.0,
+            lastmod: 0,
+        });
+    }
+
+    /// Deliver a message from `pk` as the radio would (contact message, v3 format).
+    fn incoming(app: &mut App, pk: [u8; 32], txt_type: u8, text: &str) {
+        let mut f = vec![proto::RESP_CONTACT_MSG_V3, 20, 0, 0];
+        f.extend_from_slice(&pk[..6]);
+        f.extend_from_slice(&[0xFF, txt_type]);
+        f.extend_from_slice(&(now() as u32).to_le_bytes());
+        f.extend_from_slice(text.as_bytes());
+        // Messages arrive in reply to a sync command.
+        app.inflight = Some((Expect::Sync, Instant::now()));
+        app.on_frame(&f);
+        app.inflight = None;
+    }
+
+    #[test]
+    fn admin_commands_are_tagged_and_matched() {
+        let mut app = test_app();
+        app.conn = Conn::Connected;
+        let pk = [0x7a; 32];
+        repeater(&mut app, pk);
+        app.admin_get(pk, "name");
+        app.admin_set(pk, "tx", "20");
+        app.pump_cli();
+        assert_eq!(app.admin_pending(&pk), 2);
+        let tag = app.cli_inflight[&pk].tag.clone();
+        assert!(app.cli_inflight[&pk].prefixed);
+        // A reply to something typed in the chat console is not taken by the panel.
+        incoming(&mut app, pk, proto::TXT_CLI_DATA, "> v1.18.0 (Build: x)");
+        assert_eq!(app.chats[&ChatKey::Contact(pk)].msgs.len(), 1);
+        assert_eq!(app.admin_pending(&pk), 2);
+        // The tagged reply fills in the value and stays out of the chat.
+        incoming(&mut app, pk, proto::TXT_CLI_DATA, &format!("{tag}|> Hilltop Repeater"));
+        assert_eq!(app.remotes[&pk].admin.values["name"], "Hilltop Repeater");
+        assert_eq!(app.chats[&ChatKey::Contact(pk)].msgs.len(), 1);
+        app.pump_cli();
+        let tag = app.cli_inflight[&pk].tag.clone();
+        assert_eq!(app.cli_inflight[&pk].job.cmd, "set tx 20");
+        incoming(&mut app, pk, proto::TXT_CLI_DATA, &format!("{tag}|OK"));
+        assert_eq!(app.remotes[&pk].admin.values["tx"], "20");
+        assert_eq!(app.remotes[&pk].admin.results["tx"], "OK");
+        assert_eq!(app.admin_pending(&pk), 0);
+        assert_eq!(app.remotes[&pk].admin.log.len(), 2);
+        // Region replies are reduced to the region name ("none" when unset).
+        for (key, reply, want) in [("region home", " home is gb-brent", "gb-brent"), ("region default", " default scope is <null>", "none")] {
+            app.admin_get(pk, key);
+            app.pump_cli();
+            let tag = app.cli_inflight[&pk].tag.clone();
+            incoming(&mut app, pk, proto::TXT_CLI_DATA, &format!("{tag}|{reply}"));
+            assert_eq!(app.remotes[&pk].admin.values[key], want);
+        }
+    }
+
+    #[test]
+    fn reconnects_after_a_drop_but_not_after_disconnect() {
+        let mut app = test_app();
+        app.target = Some(Target::Serial("/nonexistent/test-port".into()));
+        app.conn = Conn::Connected;
+        let gen = app.link_gen;
+        app.events_tx.send((gen, LinkEvent::Closed(Some("device disconnected".into())))).unwrap();
+        app.tick();
+        let (attempt, wait) = app.reconnect_status().expect("reconnection scheduled");
+        assert_eq!(attempt, 1);
+        assert!(wait.unwrap() <= 2);
+        // A message written while reconnecting is held, not lost.
+        let key = ChatKey::Contact([0x42; 32]);
+        assert!(app.can_queue_messages());
+        app.send_text(key, "sent later");
+        assert_eq!(app.outbox.len(), 1);
+        assert_eq!(app.chats[&key].msgs[0].status, Status::Pending);
+        // The user stops: no more attempts, and the held message is marked failed.
+        app.disconnect();
+        assert!(app.reconnect_status().is_none());
+        assert_eq!(app.chats[&key].msgs[0].status, Status::Failed);
+        // A late "closed" event from the old link doesn't restart reconnection.
+        app.events_tx.send((gen, LinkEvent::Closed(None))).unwrap();
+        app.tick();
+        assert!(app.reconnect_status().is_none());
+    }
+
+    #[test]
+    fn reconnecting_to_the_same_radio_fetches_only_changed_contacts() {
+        let mut app = test_app();
+        repeater(&mut app, [0x31; 32]);
+        app.on_reply(Expect::Contacts, Frame::EndOfContacts(1234));
+        assert_eq!(app.contacts_since, 1234);
+        let me = app.me.clone().unwrap();
+        app.on_reply(Expect::ConnectSelfInfo, Frame::SelfInfo(me.clone()));
+        assert_eq!(app.queue.front().unwrap().frame, proto::get_contacts(1234));
+        assert_eq!(app.contacts.len(), 1, "known contacts are kept");
+        // A different radio starts from scratch.
+        app.queue.clear();
+        let other = SelfInfo { pubkey: [0xE2; 32], ..me };
+        app.on_reply(Expect::ConnectSelfInfo, Frame::SelfInfo(other));
+        assert_eq!(app.queue.front().unwrap().frame, proto::get_contacts(0));
+        assert!(app.contacts.is_empty());
+    }
+
+    #[test]
+    fn cancelling_drops_queue_and_swallows_late_replies() {
+        let mut app = test_app();
+        app.conn = Conn::Connected;
+        let pk = [0x7e; 32];
+        repeater(&mut app, pk);
+        for k in ["ver", "board", "clock"] {
+            app.admin_get(pk, k);
+        }
+        app.pump_cli();
+        let tag = app.cli_inflight[&pk].tag.clone();
+        app.admin_cancel(pk);
+        assert_eq!(app.admin_pending(&pk), 0);
+        app.pump_cli();
+        assert_eq!(app.admin_pending(&pk), 0, "nothing is resent after cancelling");
+        // The reply to the command already on the air arrives later: not shown in the chat.
+        incoming(&mut app, pk, proto::TXT_CLI_DATA, &format!("{tag}|> v1.18.0"));
+        assert!(app.chats.get(&ChatKey::Contact(pk)).map(|c| c.msgs.is_empty()).unwrap_or(true));
+        assert!(!app.remotes[&pk].admin.values.contains_key("ver"));
+        assert!(app.remotes[&pk].admin.log.iter().any(|(_, c, r)| c.contains("cancelled") && r == "> v1.18.0"));
+    }
+
+    #[test]
+    fn admin_falls_back_for_firmware_without_tags() {
+        let mut app = test_app();
+        app.conn = Conn::Connected;
+        let pk = [0x7b; 32];
+        repeater(&mut app, pk);
+        app.admin_get(pk, "radio");
+        app.pump_cli();
+        // Old firmware treats "xx|get radio" as an unknown command, untagged.
+        incoming(&mut app, pk, proto::TXT_CLI_DATA, "Unknown command");
+        assert!(app.remotes[&pk].admin.no_prefix);
+        app.pump_cli();
+        assert!(!app.cli_inflight[&pk].prefixed);
+        incoming(&mut app, pk, proto::TXT_CLI_DATA, "> 869.525,250.0,11,5");
+        assert_eq!(app.remotes[&pk].admin.values["radio"], "869.525,250.0,11,5");
+        // Errors from reads are kept as results, not values.
+        app.admin_get(pk, "bridge.type");
+        app.pump_cli();
+        incoming(&mut app, pk, proto::TXT_CLI_DATA, "??: bridge.type");
+        assert!(!app.remotes[&pk].admin.values.contains_key("bridge.type"));
+        assert_eq!(app.remotes[&pk].admin.results["bridge.type"], "??: bridge.type");
+    }
+
+    #[test]
+    fn admin_timeout_retries_once_then_gives_up() {
+        let mut app = test_app();
+        app.conn = Conn::Connected;
+        let pk = [0x7c; 32];
+        repeater(&mut app, pk);
+        app.admin_action(pk, "reboot", "reboot");
+        app.pump_cli();
+        // The radio's estimate sets the wait: 1.5 × 2 s + 1.5 s = 4.5 s; short estimates get at least 3 s.
+        app.on_reply(Expect::CliSent(pk), Frame::Sent { flood: false, tag: 0, timeout_ms: 2000 });
+        assert_eq!(app.cli_inflight[&pk].timeout, Duration::from_millis(4500));
+        assert_eq!(cli_timeout(100), Duration::from_secs(3));
+        assert_eq!(cli_timeout(60_000), Duration::from_secs(40));
+        for attempt in 0..=CLI_RETRIES {
+            assert_eq!(app.cli_inflight[&pk].attempts, attempt);
+            app.cli_inflight.get_mut(&pk).unwrap().sent -= Duration::from_secs(120);
+            app.pump_cli();
+        }
+        assert_eq!(app.admin_pending(&pk), 0);
+        assert_eq!(app.remotes[&pk].admin.results["reboot"], "no reply (timed out)");
+    }
+
+    #[test]
+    fn sensor_list_is_paged_and_acl_decoded() {
+        let mut app = test_app();
+        app.conn = Conn::Connected;
+        let pk = [0x7d; 32];
+        repeater(&mut app, pk);
+        app.admin_get(pk, "sensor list");
+        app.pump_cli();
+        let tag = app.cli_inflight[&pk].tag.clone();
+        incoming(&mut app, pk, proto::TXT_CLI_DATA, &format!("{tag}|3 vars\ngps=1\ngps_interval=900\n... next:2"));
+        app.pump_cli();
+        assert_eq!(app.cli_inflight[&pk].job.cmd, "sensor list 2");
+        let tag = app.cli_inflight[&pk].tag.clone();
+        incoming(&mut app, pk, proto::TXT_CLI_DATA, &format!("{tag}|3 vars\ntemp_offset=0.5"));
+        let names: Vec<&str> = app.remotes[&pk].admin.sensors.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names, ["gps", "gps_interval", "temp_offset"]);
+        // Access list reply: (6-byte prefix, permissions) entries after the tag.
+        app.binary_pending.insert(99, (pk, BIN_ACL));
+        let mut f = vec![proto::PUSH_BINARY_RESPONSE, 0];
+        f.extend_from_slice(&99u32.to_le_bytes());
+        f.extend_from_slice(&[1, 2, 3, 4, 5, 6, 3, 9, 9, 9, 9, 9, 9, 1]);
+        app.on_frame(&f);
+        let (acl, _) = app.remotes[&pk].admin.acl.clone().unwrap();
+        assert_eq!(acl, vec![([1, 2, 3, 4, 5, 6], 3), ([9; 6], 1)]);
+    }
+
+    #[test]
+    fn directory_names_unknown_nodes_and_ranks_short_prefixes() {
+        use crate::directory::{DirNode, Directory};
+        let mut app = test_app();
+        if let Some(me) = app.me.as_mut() {
+            (me.lat, me.lon, me.freq_khz, me.bw_hz, me.sf) = (51.51, -0.13, 869_618, 62_500, 8);
+        }
+        let node = |first: u8, n: u8, kind: u8, name: &str, lat: f32, lon: f32, freq: u32| {
+            let mut pubkey = [n; 32];
+            pubkey[0] = first;
+            DirNode { pubkey, kind, name: name.into(), lat, lon, last_advert: 1, freq_khz: freq, bw_hz: 62_500, sf: 8, cr: 8 }
+        };
+        let mut nodes = vec![
+            node(0x5a, 1, 2, "Munich repeater", 48.1, 11.6, 869_525),
+            node(0x5a, 2, 2, "Acton repeater", 51.50, -0.27, 869_618),
+            node(0x5a, 3, 1, "Nearby companion", 51.52, -0.12, 869_618),
+            node(0x77, 9, 2, "Unique repeater", 53.0, -2.0, 869_618),
+        ];
+        nodes.sort_by(|a, b| a.pubkey.cmp(&b.pubkey));
+        app.directory = Some(Directory { nodes, fetched: 0 });
+        // 1-byte relay hash: repeaters only, same radio settings, nearby -> Acton.
+        let r = app.resolve(&[0x5a], true).unwrap();
+        assert_eq!((r.name.as_str(), r.candidates, r.from_directory), ("Acton repeater", 1, true));
+        assert_eq!(app.relay_name(&[0x5a]), "Acton repeater (5a)");
+        // A 4-byte neighbour prefix is exact.
+        assert_eq!(app.resolve(&[0x77, 9, 9, 9], false).unwrap().name, "Unique repeater");
+        assert!(app.resolve(&[0x78], false).is_none());
+        // Unknown direct-message senders (6-byte prefix) get a name too.
+        let mut pk = [0u8; 32];
+        pk[..6].copy_from_slice(&[0x77, 9, 9, 9, 9, 9]);
+        assert_eq!(app.name_of(&pk), "Unique repeater (not a contact)");
+        // Contacts always win over the directory.
+        repeater(&mut app, { let mut k = [0x5a; 32]; k[1] = 0xEE; k });
+        assert_eq!(app.resolve(&[0x5a], true).unwrap().name, "Hilltop");
     }
 
     #[test]
@@ -1649,6 +2619,71 @@ mod tests {
         assert_eq!(m.repeats.iter().map(|r| r.0.clone()).collect::<Vec<_>>(), vec![vec![0x7c], vec![0x5a]]);
         assert_eq!(m.repeats[0].1, 6.0);
         assert!(app.find_message(key, other).unwrap().repeats.is_empty());
+    }
+
+    #[test]
+    fn incoming_routes_are_captured_and_resolved() {
+        use crate::directory::{DirNode, Directory};
+        let mut app = test_app();
+        if let Some(me) = app.me.as_mut() {
+            (me.lat, me.lon, me.freq_khz, me.bw_hz, me.sf) = (51.52, -0.25, 869_618, 62_500, 8);
+        }
+        let node = |first: u8, n: u8, name: &str, lat: f32, lon: f32| {
+            let mut pubkey = [n; 32];
+            pubkey[0] = first;
+            DirNode { pubkey, kind: 2, name: name.into(), lat, lon, last_advert: 1, freq_khz: 869_618, bw_hz: 62_500, sf: 8, cr: 8 }
+        };
+        // Munich is beyond 300 km and dropped; Brighton is a plausible decoy the route rules out.
+        let mut nodes = vec![
+            node(0x5a, 1, "Munich 5a", 48.1, 11.6),
+            node(0x5a, 4, "Brighton 5a", 50.82, -0.14),
+            node(0x5a, 2, "Acton 5a", 51.50, -0.27),
+            node(0x7c, 3, "Ealing 7c", 51.51, -0.30),
+        ];
+        nodes.sort_by(|a, b| a.pubkey.cmp(&b.pubkey));
+        app.directory = Some(Directory { nodes, fetched: 0 });
+        let secret = util::hashtag_secret("#test");
+        app.channels.push(Channel { idx: 1, name: "#test".into(), secret });
+        let payload = proto::tests::make_group_payload(&secret, 777, "Dave: hello");
+        let flood = |path: &[u8]| {
+            let mut raw = vec![(proto::PAYLOAD_GRP_TXT << 2) | 1, path.len() as u8];
+            raw.extend_from_slice(path);
+            raw.extend_from_slice(&payload);
+            raw
+        };
+        // One copy is overheard before the message is fetched from the radio…
+        let mut f = vec![proto::PUSH_LOG_RX_DATA, 20, (-90i8) as u8];
+        f.extend(flood(&[0x5a, 0x7c]));
+        app.on_frame(&f);
+        let mut m = vec![proto::RESP_CHANNEL_MSG_V3, 20, 0, 0, 1, 2, 0];
+        m.extend_from_slice(&777u32.to_le_bytes());
+        m.extend_from_slice(b"Dave: hello");
+        app.inflight = Some((Expect::Sync, Instant::now()));
+        app.on_frame(&m);
+        // …and another, by a different route, afterwards (plus a duplicate, ignored).
+        for path in [&[0x7c][..], &[0x7c][..]] {
+            let mut f = vec![proto::PUSH_LOG_RX_DATA, 12, (-95i8) as u8];
+            f.extend(flood(path));
+            app.on_frame(&f);
+        }
+        let key = ChatKey::Channel(secret);
+        let msg = app.chats[&key].msgs[0].clone();
+        assert_eq!(msg.paths.iter().map(|p| p.hashes.clone()).collect::<Vec<_>>(), vec![vec![0x5a, 0x7c], vec![0x7c]]);
+        let rv = app.route_view(key, &msg, &msg.paths[0]);
+        let names: Vec<String> = rv.hops.iter().map(|h| h.chosen.as_ref().unwrap().name.clone()).collect();
+        assert_eq!(names, ["Acton 5a", "Ealing 7c"]);
+        assert_eq!(rv.hops[0].confidence, crate::route::Confidence::BestFit(2));
+        let (centre, _, via) = rv.sender_area.unwrap();
+        assert_eq!(via, "Acton 5a");
+        assert!((centre.0 - 51.50).abs() < 0.01);
+        // Direct messages: matched by sender/recipient hash and time.
+        let pk = [0x42; 32];
+        repeater(&mut app, pk);
+        let mut f = vec![proto::PUSH_LOG_RX_DATA, 20, (-90i8) as u8];
+        f.extend_from_slice(&[(proto::PAYLOAD_TXT_MSG << 2) | 1, 1, 0x7c, 0xD1, 0x42, 0, 0, 1, 2]);
+        app.on_frame(&f);
+        incoming(&mut app, pk, proto::TXT_PLAIN, "hi there");
+        assert_eq!(app.chats[&ChatKey::Contact(pk)].msgs[0].paths[0].hashes, vec![0x7c]);
     }
 
     #[test]

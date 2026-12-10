@@ -120,8 +120,11 @@ The Flatpak has these permissions:
 | Display (Wayland or X11) with GPU | The window and its OpenGL drawing. |
 | All devices (`--device=all`) | Opening the USB serial port. Flatpak has no narrower permission for serial ports. |
 | Talking to BlueZ on the system bus | Bluetooth. |
+| Network | Only for two optional features, both off unless you switch them on: the node directory (Settings › Node), which downloads the public node list from map.meshcore.io, and the route map background, which downloads map tiles from tile.openstreetmap.org. |
 
-The app has no network access and no access to your files. Its message history is stored in
+The app doesn't use the network unless you switch on the node directory or the map background, and it has no
+access to your files.
+Its message history is stored in
 `~/.var/app/io.github.sblandford.MeshCoreClient/data/meshcore-client`.
 
 ### Portable tar.gz
