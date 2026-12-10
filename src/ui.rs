@@ -105,6 +105,7 @@ pub struct Gui {
     filter: Filter,
     favourites_only: bool,
     password: String,
+    remember_password: bool,
     confirm: Option<(String, Box<dyn Fn(&mut App)>)>,
     title: String,
     info: Option<(ChatKey, u64)>,
@@ -141,6 +142,7 @@ impl Gui {
             filter: Filter::All,
             favourites_only: false,
             password: String::new(),
+            remember_password: true,
             confirm: None,
             title: String::new(),
             info: None,
@@ -668,6 +670,10 @@ impl Gui {
                 ui.close();
             }
             if c.kind == proto::ADV_REPEATER || c.kind == proto::ADV_ROOM {
+                if self.app.passwords.get(&pk).is_some() && ui.button("Forget saved password").clicked() {
+                    self.app.forget_password(pk);
+                    ui.close();
+                }
                 if ui.add_enabled(on, egui::Button::new("Request status")).clicked() {
                     self.app.request_status(pk);
                     ui.close();
@@ -739,15 +745,32 @@ impl Gui {
                 match logged {
                     Some(admin) => {
                         ui.label(RichText::new(if admin { "✔ Logged in (admin)" } else { "✔ Logged in" }).color(Color32::from_rgb(90, 200, 120)));
+                        if self.app.passwords.get(&pk).is_some() {
+                            ui.label(RichText::new("· password saved").small().color(Color32::GRAY));
+                        }
                         if ui.add_enabled(on, egui::Button::new("Log out")).clicked() {
                             self.app.logout(pk);
                         }
                     }
                     None => {
-                        ui.add(egui::TextEdit::singleline(&mut self.password).password(true).hint_text(if c.kind == proto::ADV_ROOM { "Room password" } else { "Admin password" }).desired_width(140.0));
-                        if ui.add_enabled(on && busy.is_none(), egui::Button::new("Log in")).clicked() {
-                            let p = self.password.clone();
-                            self.app.login(pk, &p);
+                        let saved = self.app.passwords.get(&pk).map(str::to_string);
+                        let hint = match (&saved, c.kind) {
+                            (Some(_), _) => "•••••••• saved",
+                            (None, proto::ADV_ROOM) => "Room password",
+                            (None, _) => "Admin password",
+                        };
+                        let r = ui.add(egui::TextEdit::singleline(&mut self.password).password(true).hint_text(hint).desired_width(140.0));
+                        if saved.is_some() {
+                            r.clone().on_hover_text("A saved password will be used. Type a different one to replace it.");
+                        }
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if ui.add_enabled(on && busy.is_none(), egui::Button::new("Log in")).clicked() || (enter && on && busy.is_none()) {
+                            let p = if self.password.is_empty() { saved.clone().unwrap_or_default() } else { std::mem::take(&mut self.password) };
+                            self.app.login(pk, &p, self.remember_password);
+                        }
+                        ui.checkbox(&mut self.remember_password, "Remember").on_hover_text("Save the password on this computer after a successful login");
+                        if saved.is_some() && ui.small_button("Forget").on_hover_text("Forget the saved password").clicked() {
+                            self.app.forget_password(pk);
                         }
                     }
                 }

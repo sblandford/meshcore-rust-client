@@ -2,7 +2,7 @@
 
 use crate::link::{Link, LinkEvent, Notify, Target};
 use crate::proto::{self, Contact, DeviceInfo, Frame, SelfInfo};
-use crate::store::{Settings, Store};
+use crate::store::{Passwords, Settings, Store};
 use crate::util::{self, hex, now};
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{channel, Receiver};
@@ -243,6 +243,9 @@ pub struct App {
     pub rx_log: VecDeque<LogLine>,
     pub toasts: VecDeque<(String, Instant)>,
     pub settings: Settings,
+    pub passwords: Passwords,
+    /// Login attempts awaiting a reply: (password used, remember it on success).
+    pending_login: HashMap<[u8; 32], (String, bool)>,
     /// Contacts whose direct messages are dropped.
     pub blocked_keys: Vec<[u8; 32]>,
     /// Sender names whose channel / room-server posts are dropped.
@@ -308,6 +311,8 @@ impl App {
             rx_log: VecDeque::new(),
             toasts: VecDeque::new(),
             settings: Settings::load(),
+            passwords: Passwords::load(),
+            pending_login: HashMap::new(),
             blocked_keys: Vec::new(),
             blocked_names: Vec::new(),
             selected: None,
@@ -627,6 +632,7 @@ impl App {
             Expect::AdvertPath(pk) => self.remote(pk).advert_path = None,
             Expect::Cli => self.toast(format!("Command failed: {why} (the local console needs firmware v1.18 or later)")),
             Expect::Login(pk) | Expect::Remote(pk, _) | Expect::Trace(pk) | Expect::Binary(pk, _) => {
+                self.pending_login.remove(&pk);
                 self.remote(pk).busy = None;
                 self.toast(format!("Request failed: {why}"));
             }
@@ -689,6 +695,11 @@ impl App {
                     let r = self.remote(pk);
                     r.logged_in = Some(admin);
                     r.busy = None;
+                    if let Some((pw, true)) = self.pending_login.remove(&pk) {
+                        if !pw.is_empty() {
+                            self.passwords.set(pk, &pw);
+                        }
+                    }
                     let name = self.name_of(&pk);
                     self.toast(format!("Logged in to {name}{}", if admin { " (admin)" } else { "" }));
                 }
@@ -698,7 +709,15 @@ impl App {
                     let r = self.remote(pk);
                     r.logged_in = None;
                     r.busy = None;
-                    self.toast("Login failed – wrong password?".into());
+                    let used = self.pending_login.remove(&pk).map(|p| p.0);
+                    if used.is_some() && used.as_deref() == self.passwords.get(&pk) {
+                        // The saved password no longer works (e.g. it was changed on the node).
+                        self.passwords.remove(&pk);
+                        let name = self.name_of(&pk);
+                        self.toast(format!("Login failed: the saved password for {name} was rejected, so it has been forgotten"));
+                    } else {
+                        self.toast("Login failed – wrong password?".into());
+                    }
                 }
             }
             Frame::StatusResponse { prefix, data } => {
@@ -996,9 +1015,17 @@ impl App {
         Ok(())
     }
 
-    pub fn login(&mut self, pk: [u8; 32], password: &str) {
+    /// Log in to a repeater or room server; with `remember`, the password is saved on success.
+    pub fn login(&mut self, pk: [u8; 32], password: &str, remember: bool) {
+        self.pending_login.insert(pk, (password.to_string(), remember));
         self.remote(pk).busy = Some("Logging in…");
         self.push(proto::login(&pk, password), Expect::Login(pk));
+    }
+
+    pub fn forget_password(&mut self, pk: [u8; 32]) {
+        self.passwords.remove(&pk);
+        let name = self.name_of(&pk);
+        self.toast(format!("Saved password for {name} forgotten"));
     }
 
     pub fn logout(&mut self, pk: [u8; 32]) {
@@ -1537,6 +1564,51 @@ mod tests {
         let mut f = vec![proto::PUSH_LOG_RX_DATA, 24, (-80i8) as u8];
         f.extend(raw);
         app.on_frame(&f);
+    }
+
+    #[test]
+    fn login_saves_and_forgets_passwords() {
+        let mut app = test_app();
+        let pk = [0x6b; 32];
+        app.contacts.push(Contact {
+            pubkey: pk,
+            kind: proto::ADV_REPEATER,
+            flags: 0,
+            out_path_len: proto::OUT_PATH_UNKNOWN,
+            out_path: [0; 64],
+            name: "Hilltop".into(),
+            last_advert: 0,
+            lat: 0.0,
+            lon: 0.0,
+            lastmod: 0,
+        });
+        app.passwords.remove(&pk);
+        let success = |app: &mut App| {
+            let mut f = vec![proto::PUSH_LOGIN_SUCCESS, 1];
+            f.extend_from_slice(&pk[..6]);
+            app.on_frame(&f);
+        };
+        let fail = |app: &mut App| {
+            let mut f = vec![proto::PUSH_LOGIN_FAIL, 0];
+            f.extend_from_slice(&pk[..6]);
+            app.on_frame(&f);
+        };
+        // Not remembered when the box is unticked.
+        app.login(pk, "first", false);
+        success(&mut app);
+        assert_eq!(app.passwords.get(&pk), None);
+        // Remembered after a successful login.
+        app.login(pk, "secret", true);
+        success(&mut app);
+        assert_eq!(app.passwords.get(&pk), Some("secret"));
+        // A wrong *typed* password doesn't discard the saved one.
+        app.login(pk, "typo", true);
+        fail(&mut app);
+        assert_eq!(app.passwords.get(&pk), Some("secret"));
+        // The saved password being rejected forgets it.
+        app.login(pk, "secret", true);
+        fail(&mut app);
+        assert_eq!(app.passwords.get(&pk), None);
     }
 
     #[test]

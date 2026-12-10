@@ -191,6 +191,67 @@ impl Store {
 
 // ---------------------------------------------------------------- settings
 
+/// Saved repeater / room-server passwords, keyed by the node's public key.
+///
+/// Stored as plain text in `passwords.txt` in the data directory, readable only by the
+/// current user (mode 0600 on Linux/macOS; `%APPDATA%` is per-user on Windows).
+pub struct Passwords {
+    map: HashMap<[u8; 32], String>,
+    path: PathBuf,
+}
+
+impl Passwords {
+    pub fn load() -> Passwords {
+        Self::load_from(crate::util::data_dir().join("passwords.txt"))
+    }
+
+    fn load_from(path: PathBuf) -> Passwords {
+        let map = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let (k, v) = l.split_once('\t')?;
+                Some((unhex(k)?.try_into().ok()?, unesc(v)))
+            })
+            .collect();
+        Passwords { map, path }
+    }
+
+    pub fn get(&self, pk: &[u8; 32]) -> Option<&str> {
+        self.map.get(pk).map(String::as_str)
+    }
+
+    pub fn set(&mut self, pk: [u8; 32], password: &str) {
+        if self.map.get(&pk).map(String::as_str) != Some(password) {
+            self.map.insert(pk, password.to_string());
+            self.save();
+        }
+    }
+
+    pub fn remove(&mut self, pk: &[u8; 32]) {
+        if self.map.remove(pk).is_some() {
+            self.save();
+        }
+    }
+
+    fn save(&self) {
+        let mut lines: Vec<String> = self.map.iter().map(|(k, v)| format!("{}\t{}\n", hex(k), esc(v))).collect();
+        lines.sort();
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            opts.mode(0o600);
+            // Tighten an existing file too (mode only applies when creating).
+            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
+        }
+        if let Ok(mut f) = opts.open(&self.path) {
+            let _ = f.write_all(lines.concat().as_bytes());
+        }
+    }
+}
+
 pub struct Settings {
     pub map: Vec<(String, String)>,
 }
@@ -262,6 +323,27 @@ mod tests {
         assert_eq!(ta, vec![(1, "keep\twith tab", Status::Failed), (3, "delivered", Status::Delivered(900))]);
         assert_eq!(h[&b].iter().map(|m| m.id).collect::<Vec<_>>(), vec![5]);
         assert_eq!(next, 6);
+    }
+
+    #[test]
+    fn passwords_round_trip_privately() {
+        let path = std::env::temp_dir().join(format!("mc-pw-test-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut p = Passwords::load_from(path.clone());
+            p.set([1; 32], "s3cret\twith tab");
+            p.set([2; 32], "other");
+            p.remove(&[2; 32]);
+        }
+        let p = Passwords::load_from(path.clone());
+        assert_eq!(p.get(&[1; 32]), Some("s3cret\twith tab"));
+        assert_eq!(p.get(&[2; 32]), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

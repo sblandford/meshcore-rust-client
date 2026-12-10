@@ -20,6 +20,8 @@ companion radios. It runs on Linux, Windows and macOS, and connects over **USB s
 - **Repeaters:** log in as admin, remote CLI console, status (battery, noise floor, packet counters, airtime, uptime and so on),
   telemetry, **ping** (round-trip time and SNR both ways), trace route (out and back, with per-hop SNR),
   neighbour list, owner info and path discovery.
+  Repeater and room-server passwords can be remembered after a successful login (shown as `•••••••• saved` in the
+  password box); they are kept in `passwords.txt` in the data folder below, readable only by your user account.
 - **Contacts:** list with type filter, search, favourites and last-heard time. Reset path, set a route manually,
   see which route the last advert arrived by, share by zero-hop advert, copy or import `meshcore://` contact
   links, copy the public key, remove.
