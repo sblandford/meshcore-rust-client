@@ -1280,7 +1280,7 @@ dependencies = [
 
 [[package]]
 name = "meshcore-client"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "dispatch2",
  "eframe",

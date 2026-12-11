@@ -204,6 +204,7 @@ fn listen_routes(rx: &std::sync::mpsc::Receiver<link::LinkEvent>, secs: u64, cha
                         let conf = match h.confidence {
                             route::Confidence::Unique => "unique".to_string(),
                             route::Confidence::BestFit(k) => format!("best of {k}"),
+                            route::Confidence::ClearBest(k) => format!("clear best of {k}"),
                             route::Confidence::Guess(k) => format!("guess of {k}"),
                             route::Confidence::Unknown => "unknown".into(),
                         };
@@ -237,10 +238,22 @@ fn main() -> eframe::Result<()> {
         for h in &args[i + 1..] {
             let Some(p) = util::unhex(h) else { continue };
             let m = dir.matches(&p);
-            match m {
-                [] => println!("{h}: not in the directory"),
-                [n] => println!("{h}: {} ({}, last seen {})", n.name, proto::type_name(n.kind), util::ago(n.last_advert as u64)),
-                many => println!("{h}: {} matches, e.g. {}", many.len(), many.iter().take(3).map(|n| n.name.as_str()).collect::<Vec<_>>().join(", ")),
+            if m.is_empty() {
+                println!("{h}: not in the directory");
+            }
+            for n in m {
+                println!(
+                    "{h}: {} [{}] ({}, last seen {}, {:.3},{:.3}, {:.3} MHz bw {} sf {})",
+                    n.name,
+                    util::hex(&n.pubkey[..4]),
+                    proto::type_name(n.kind),
+                    util::ago(n.last_advert as u64),
+                    n.lat,
+                    n.lon,
+                    n.freq_khz as f64 / 1000.0,
+                    n.bw_hz,
+                    n.sf
+                );
             }
         }
         return Ok(());

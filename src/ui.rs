@@ -1906,10 +1906,25 @@ impl Gui {
         let sel = self.route_sel.min(m.paths.len() - 1);
         let rv = self.app.route_view(key, m, &m.paths[sel]);
         let mut prev = rv.sender.or(rv.sender_area.as_ref().map(|a| a.0));
-        let dist = |a: Option<(f64, f64)>, b: Option<(f64, f64)>| match (a, b) {
-            (Some(a), Some(b)) => format!("{:.0} km", crate::directory::distance_km(a.0, a.1, b.0, b.1)),
-            _ => String::new(),
+        // A leg's distance, flagged when it is too long for the radio links it spans.
+        let leg = |ui: &mut egui::Ui, a: Option<(f64, f64)>, b: Option<(f64, f64)>, links: u32| match (a, b) {
+            (Some(a), Some(b)) => {
+                let d = crate::directory::distance_km(a.0, a.1, b.0, b.1);
+                if d / links.max(1) as f64 > crate::route::IMPLAUSIBLE_LINK_KM {
+                    let how = if links > 1 { format!(" over {links} links") } else { String::new() };
+                    ui.label(RichText::new(format!("⚠ {d:.0} km")).small().color(Color32::from_rgb(230, 90, 80))).on_hover_text(format!(
+                        "{d:.0} km{how} is further than LoRa repeaters normally reach (about {:.0} km per link), so a hop near here is probably misidentified.",
+                        crate::route::IMPLAUSIBLE_LINK_KM
+                    ));
+                } else {
+                    ui.label(RichText::new(format!("{d:.0} km")).small().color(Color32::GRAY));
+                }
+            }
+            _ => {
+                ui.label("");
+            }
         };
+        let mut since = 0u32;
         egui::Grid::new("route_hops").num_columns(5).spacing([10.0, 3.0]).striped(true).show(ui, |ui| {
             ui.label(RichText::new("From").color(Color32::GRAY));
             ui.label("");
@@ -1927,14 +1942,46 @@ impl Gui {
                 };
                 let (txt, col) = match h.confidence {
                     Confidence::Unique => ("unique".to_string(), Color32::from_rgb(90, 200, 120)),
+                    Confidence::ClearBest(n) => (format!("clear best of {n}"), Color32::from_rgb(150, 210, 110)),
                     Confidence::BestFit(n) => (format!("best fit of {n}"), Color32::from_rgb(240, 200, 90)),
                     Confidence::Guess(n) => (format!("guess, {n} share this hash"), Color32::LIGHT_RED),
                     Confidence::Unknown => ("no known node".to_string(), Color32::GRAY),
                 };
-                ui.label(RichText::new(txt).small().color(col));
-                ui.label(RichText::new(dist(prev, here)).small().color(Color32::GRAY));
+                let r = ui.label(RichText::new(txt).small().color(col));
+                if !h.alternatives.is_empty() {
+                    r.on_hover_ui(|ui| {
+                        ui.label(RichText::new(format!("Other nodes with hash {}:", hex(&h.hash))).strong());
+                        for a in &h.alternatives {
+                            let c = &a.cand;
+                            let place = match c.pos {
+                                Some((la, lo)) => format!("{la:.3}, {lo:.3}"),
+                                None => "location unknown".into(),
+                            };
+                            let src = if c.from_directory { "map" } else { "your contacts" };
+                            let extra = match a.extra_km {
+                                Some(e) if e < 1.0 => ", fits about as well".to_string(),
+                                Some(e) => format!(", would add {e:.0} km"),
+                                None => String::new(),
+                            };
+                            ui.label(format!("• {} [{}…] ({place}, from {src}){extra}", c.name, hex(&c.pubkey[..4])));
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "\"Clear best\" means every other node would lengthen the route by {:.0} km or more.",
+                                crate::route::CLEAR_MARGIN_KM
+                            ))
+                            .small()
+                            .color(Color32::GRAY),
+                        );
+                    });
+                }
+                since += 1;
                 if here.is_some() {
+                    leg(ui, prev, here, since);
                     prev = here;
+                    since = 0;
+                } else {
+                    ui.label("");
                 }
                 ui.end_row();
             }
@@ -1942,9 +1989,21 @@ impl Gui {
             ui.label("");
             ui.label("you");
             ui.label(RichText::new(format!("heard at {:+.1} dB", m.paths[sel].snr)).small().color(Color32::GRAY));
-            ui.label(RichText::new(dist(prev, rv.me)).small().color(Color32::GRAY));
+            leg(ui, prev, rv.me, since + 1);
             ui.end_row();
         });
+        if m.paths[sel].hash_size <= 1 && rv.hops.iter().any(|h| matches!(h.confidence, Confidence::Guess(_))) {
+            ui.label(
+                RichText::new(
+                    "This route uses 1-byte relay hashes, each shared by many repeaters. Hops marked \"guess\" are the most compact chain that fits, not a certain identification.",
+                )
+                .small()
+                .color(Color32::from_rgb(230, 150, 90)),
+            );
+        }
+        // Unnamed hops: offer the node directory (or show its state), as under neighbour lists.
+        let unnamed: Vec<Vec<u8>> = rv.hops.iter().filter(|h| h.chosen.is_none()).map(|h| h.hash.clone()).collect();
+        self.directory_hint(ui, &unnamed);
         if let Some((c, r, via)) = &rv.sender_area {
             ui.label(RichText::new(format!("{} is probably within about {r:.0} km of {via} ({:.3}, {:.3}), the first relay to hear them.", rv.sender_name, c.0, c.1)).small());
         }
@@ -1972,13 +2031,20 @@ impl Gui {
         } else if let Some((c, _, _)) = &rv.sender_area {
             pts.push((format!("≈ {}", rv.sender_name), *c, Color32::from_rgb(240, 140, 40)));
         }
+        // links[i]: radio links between point i-1 and point i (more where unplaced hops lie between).
+        let mut links: Vec<u32> = vec![0; pts.len()];
+        let mut since = 0;
         for h in &rv.hops {
+            since += 1;
             if let Some(p) = h.chosen.as_ref().and_then(|c| c.pos) {
                 pts.push((h.chosen.as_ref().unwrap().name.clone(), p, Color32::from_rgb(40, 120, 230)));
+                links.push(since);
+                since = 0;
             }
         }
         if let Some(me) = rv.me {
             pts.push(("you".into(), me, Color32::from_rgb(40, 170, 80)));
+            links.push(since + 1);
         }
         if pts.len() < 2 {
             return;
@@ -2076,7 +2142,15 @@ impl Gui {
             let radius = (r * 1000.0 / metres_per_pixel(c.0, zoom)) as f32;
             painter.circle(to_screen(project(c.0, c.1)), radius, Color32::from_rgba_unmultiplied(240, 140, 40, 40), egui::Stroke::new(1.5, Color32::from_rgb(240, 140, 40)));
         }
-        for w in world.windows(2) {
+        for (i, w) in world.windows(2).enumerate() {
+            let (a, b) = (pts[i].1, pts[i + 1].1);
+            let per_link = crate::directory::distance_km(a.0, a.1, b.0, b.1) / links[i + 1].max(1) as f64;
+            if per_link > crate::route::IMPLAUSIBLE_LINK_KM {
+                // Too far for the radio links between: probably a misidentified hop.
+                let stroke = egui::Stroke::new(2.0, Color32::from_rgb(210, 70, 60));
+                painter.extend(egui::Shape::dashed_line(&[to_screen(w[0]), to_screen(w[1])], stroke, 8.0, 6.0));
+                continue;
+            }
             painter.line_segment([to_screen(w[0]), to_screen(w[1])], egui::Stroke::new(2.0, Color32::from_rgb(90, 90, 90)));
         }
         for ((label, _, col), w) in pts.iter().zip(&world) {

@@ -41,6 +41,14 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.4.2" date="2026-12-11">
+      <description>
+        <p>The node directory is now on by default, so relays and neighbours are named out of the box. Message
+        routes show how certain each hop's identification is, list the other nodes sharing a hash, flag legs too
+        long for LoRa links, mark 1-byte routes as guesses, and no longer jump across the country through nodes
+        with no known location.</p>
+      </description>
+    </release>
     <release version="0.4.1" date="2026-12-11">
       <description>
         <p>Check for updates in About, with automatic download, verification and installation for the Windows

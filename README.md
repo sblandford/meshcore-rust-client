@@ -50,9 +50,11 @@ companion radios. It runs on Linux, Windows and macOS, and connects over **USB s
   node directory, hashes shared by several repeaters resolved by choosing the most geographically plausible chain
   (short realistic links, near you, recently active), the sender's approximate area (near the first relay) when
   they haven't advertised a location, and a small route map, optionally over an OpenStreetMap background
-  (off by default; tiles cached for 30 days, © OpenStreetMap contributors). Channel posts are matched exactly
-  by decryption.
-- **Node directory (optional, off by default):** names relays, repeater neighbours and unknown senders that
+  (off by default; tiles cached for 30 days, © OpenStreetMap contributors). Each hop says how sure the match is
+  (unique, clear best, best fit or guess); hovering lists the other nodes sharing its hash and how far they would
+  take the route out of its way. Legs too long for LoRa links are flagged in red, and 1-byte routes, whose hashes
+  are shared by many repeaters, are marked as guesses. Channel posts are matched exactly by decryption.
+- **Node directory (on by default; can be switched off in Settings › Node):** names relays, repeater neighbours and unknown senders that
   aren't in your contacts, using the public node list of the official MeshCore map (map.meshcore.io; no account
   or API key). The whole list (about 20 MB) is downloaded once a day with your system's `curl`, so nothing reveals
   which nodes you look up, and kept as a 5 MB index. Short route hashes are matched to repeaters on your radio

@@ -418,7 +418,8 @@ impl App {
             .filter_map(|h| util::unhex(h)?.try_into().ok())
             .collect();
         app.blocked_names = app.settings.get("blocked_names").unwrap_or("").split('\n').filter(|n| !n.is_empty()).map(str::to_string).collect();
-        if app.directory_enabled() {
+        // (Unit tests never touch the network.)
+        if app.directory_enabled() && !cfg!(test) {
             app.directory = crate::directory::Directory::load();
             app.refresh_directory_if_stale();
         }
@@ -509,8 +510,9 @@ impl App {
 
     // ------------------------------------------------------------ online node directory
 
+    /// On unless the user has switched it off.
     pub fn directory_enabled(&self) -> bool {
-        self.settings.get("directory") == Some("1")
+        self.settings.get("directory") != Some("0")
     }
 
     pub fn set_directory_enabled(&mut self, on: bool) {
@@ -537,6 +539,11 @@ impl App {
     pub fn update_directory(&mut self) {
         if self.dir_job.is_some() {
             return;
+        }
+        if self.settings.get("directory_notice").is_none() {
+            // First download (the feature is on by default): say what is happening and how to stop it.
+            self.settings.set("directory_notice", "1");
+            self.toast("Downloading the public MeshCore node list (about 20 MB, from map.meshcore.io) to name unknown nodes. You can switch this off in Settings › Node.".into());
         }
         let slot = Arc::new(std::sync::Mutex::new(None));
         let (s2, wake) = (slot.clone(), self.wake.clone());
@@ -1430,38 +1437,60 @@ impl App {
     /// our radio settings.
     fn hop_candidates(&self, hash: &[u8]) -> Vec<crate::route::Candidate> {
         use crate::route::Candidate;
+        struct Raw {
+            kind: u8,
+            cand: Candidate,
+            /// Last heard (unix seconds).
+            heard: u64,
+            /// Radio settings, if known (None for contacts: heard by our own radio, so on ours).
+            radio: Option<(u32, u32, u8)>,
+        }
         let pos = |la: f64, lo: f64| if la != 0.0 || lo != 0.0 { Some((la, lo)) } else { None };
-        let mut v: Vec<(u8, Candidate)> = self
+        let mut v: Vec<Raw> = self
             .contacts
             .iter()
             .filter(|c| c.pubkey.starts_with(hash))
-            .map(|c| (c.kind, Candidate { name: c.name.clone(), pubkey: c.pubkey, pos: pos(c.lat, c.lon), from_directory: false }))
+            .map(|c| Raw {
+                kind: c.kind,
+                cand: Candidate { name: c.name.clone(), pubkey: c.pubkey, pos: pos(c.lat, c.lon), from_directory: false },
+                // The radio's own timestamp of the last advert is the more trustworthy of the two.
+                heard: c.lastmod.max(c.last_advert) as u64,
+                radio: None,
+            })
             .collect();
         if let Some(dir) = &self.directory {
-            let mut d: Vec<&crate::directory::DirNode> = dir.matches(hash).iter().filter(|n| !v.iter().any(|(_, c)| c.pubkey == n.pubkey)).collect();
-            if let Some(me) = &self.me {
-                let same = |n: &&crate::directory::DirNode| n.freq_khz != 0 && n.freq_khz.abs_diff(me.freq_khz) <= 25 && n.bw_hz == me.bw_hz && n.sf == me.sf;
-                if d.iter().any(same) {
-                    d.retain(same);
+            for n in dir.matches(hash) {
+                if !v.iter().any(|r| r.cand.pubkey == n.pubkey) {
+                    v.push(Raw {
+                        kind: n.kind,
+                        cand: Candidate { name: n.name.clone(), pubkey: n.pubkey, pos: pos(n.lat as f64, n.lon as f64), from_directory: true },
+                        heard: n.last_advert as u64,
+                        radio: (n.freq_khz != 0).then_some((n.freq_khz, n.bw_hz, n.sf)),
+                    });
                 }
             }
-            // Keep plausible relays: near us (if we know where we are) and heard recently.
-            if let Some(me) = self.me.as_ref().filter(|m| m.lat != 0.0 || m.lon != 0.0) {
-                let near = |n: &&crate::directory::DirNode| (n.lat != 0.0 || n.lon != 0.0) && crate::directory::distance_km(me.lat, me.lon, n.lat as f64, n.lon as f64) < 300.0;
-                if d.iter().any(near) {
-                    d.retain(near);
-                }
-            }
-            let recent = |n: &&crate::directory::DirNode| now().saturating_sub(n.last_advert as u64) < 30 * 86_400;
-            if d.iter().any(recent) {
-                d.retain(recent);
-            }
-            v.extend(d.into_iter().map(|n| (n.kind, Candidate { name: n.name.clone(), pubkey: n.pubkey, pos: pos(n.lat as f64, n.lon as f64), from_directory: true })));
         }
-        if v.iter().any(|(k, _)| *k == proto::ADV_REPEATER) {
-            v.retain(|(k, _)| *k == proto::ADV_REPEATER);
+        // Narrow down to plausible relays, each step only if something survives it.
+        fn narrow(v: &mut Vec<Raw>, keep: impl Fn(&Raw) -> bool) {
+            if v.iter().any(&keep) {
+                v.retain(keep);
+            }
         }
-        v.into_iter().map(|(_, c)| c).collect()
+        if let Some(me) = &self.me {
+            narrow(&mut v, |r| r.radio.is_none_or(|(f, bw, sf)| f.abs_diff(me.freq_khz) <= 25 && bw == me.bw_hz && sf == me.sf));
+        }
+        // Near us, if we know where we are. Contacts with no location can't be ruled out by
+        // distance; map entries with none are too vague to be worth offering.
+        if let Some(me) = self.me.as_ref().filter(|m| m.lat != 0.0 || m.lon != 0.0) {
+            narrow(&mut v, |r| match r.cand.pos {
+                Some((la, lo)) => crate::directory::distance_km(me.lat, me.lon, la, lo) < 300.0,
+                None => !r.cand.from_directory,
+            });
+        }
+        let t = now();
+        narrow(&mut v, |r| t.saturating_sub(r.heard) < 30 * 86_400);
+        narrow(&mut v, |r| r.kind == proto::ADV_REPEATER);
+        v.into_iter().map(|r| r.cand).collect()
     }
 
     /// Name the hops of a route, resolving shared hashes geographically.
@@ -2781,7 +2810,12 @@ mod tests {
         let rv = app.route_view(key, &msg, &msg.paths[0]);
         let names: Vec<String> = rv.hops.iter().map(|h| h.chosen.as_ref().unwrap().name.clone()).collect();
         assert_eq!(names, ["Acton 5a", "Ealing 7c"]);
-        assert_eq!(rv.hops[0].confidence, crate::route::Confidence::BestFit(2));
+        // Brighton is close enough to be a real (if poorer) alternative, so with a 1-byte hash
+        // this is only a guess.
+        assert_eq!(rv.hops[0].confidence, crate::route::Confidence::Guess(2));
+        let alt = &rv.hops[0].alternatives[0];
+        assert_eq!(alt.cand.name, "Brighton 5a");
+        assert!((50.0..100.0).contains(&alt.extra_km.unwrap()));
         let (centre, _, via) = rv.sender_area.unwrap();
         assert_eq!(via, "Acton 5a");
         assert!((centre.0 - 51.50).abs() < 0.01);
