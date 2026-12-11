@@ -13,6 +13,8 @@ pub const ATTRIBUTION: &str = "© OpenStreetMap contributors";
 const URL: &str = "https://tile.openstreetmap.org";
 const MAX_AGE_SECS: u64 = 30 * 86_400;
 const MAX_PARALLEL: usize = 2;
+/// Most tiles kept in memory (each about 256 KB of texture); the least recently used go first.
+const MAX_IN_MEMORY: usize = 300;
 
 type Key = (u8, u32, u32);
 
@@ -23,7 +25,9 @@ enum Tile {
 }
 
 pub struct Tiles {
-    mem: HashMap<Key, Tile>,
+    /// Tiles in memory, with when each was last asked for (a running count).
+    mem: HashMap<Key, (Tile, u64)>,
+    clock: u64,
     done: Arc<Mutex<Vec<(Key, Option<Vec<u8>>)>>>,
     in_flight: usize,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -44,7 +48,7 @@ fn fresh(p: &std::path::Path) -> bool {
 
 impl Tiles {
     pub fn new(wake: Arc<dyn Fn() + Send + Sync>) -> Tiles {
-        Tiles { mem: HashMap::new(), done: Arc::new(Mutex::new(Vec::new())), in_flight: 0, wake }
+        Tiles { mem: HashMap::new(), clock: 0, done: Arc::new(Mutex::new(Vec::new())), in_flight: 0, wake }
     }
 
     fn texture(ctx: &egui::Context, key: Key, png: &[u8]) -> Option<egui::TextureHandle> {
@@ -55,21 +59,27 @@ impl Tiles {
 
     /// The tile's texture if available; otherwise start loading it (from disk or the network).
     pub fn get(&mut self, ctx: &egui::Context, key: Key) -> Option<egui::TextureHandle> {
+        self.clock += 1;
+        let now = self.clock;
         // Collect finished downloads.
         for (k, bytes) in std::mem::take(&mut *self.done.lock().unwrap()) {
             self.in_flight = self.in_flight.saturating_sub(1);
             let t = bytes.and_then(|b| Self::texture(ctx, k, &b)).map(Tile::Ready).unwrap_or(Tile::Failed);
-            self.mem.insert(k, t);
+            self.mem.insert(k, (t, now));
         }
-        match self.mem.get(&key) {
-            Some(Tile::Ready(t)) => return Some(t.clone()),
+        self.evict();
+        match self.mem.get_mut(&key) {
+            Some((Tile::Ready(t), used)) => {
+                *used = now;
+                return Some(t.clone());
+            }
             Some(_) => return None,
             None => {}
         }
         let path = cache_path(key);
         if fresh(&path) {
             if let Some(t) = std::fs::read(&path).ok().and_then(|b| Self::texture(ctx, key, &b)) {
-                self.mem.insert(key, Tile::Ready(t.clone()));
+                self.mem.insert(key, (Tile::Ready(t.clone()), now));
                 return Some(t);
             }
         }
@@ -77,7 +87,7 @@ impl Tiles {
             return None; // asked again on a later frame
         }
         self.in_flight += 1;
-        self.mem.insert(key, Tile::Loading);
+        self.mem.insert(key, (Tile::Loading, now));
         let (done, wake) = (self.done.clone(), self.wake.clone());
         std::thread::spawn(move || {
             let bytes = download(key, &path);
@@ -85,6 +95,28 @@ impl Tiles {
             wake();
         });
         None
+    }
+}
+
+impl Tiles {
+    /// A tile already in memory, without loading anything.
+    pub fn cached(&self, key: Key) -> Option<egui::TextureHandle> {
+        match self.mem.get(&key) {
+            Some((Tile::Ready(t), _)) => Some(t.clone()),
+            _ => None,
+        }
+    }
+
+    /// Drop the least recently used tiles once there are too many (never ones still loading).
+    fn evict(&mut self) {
+        if self.mem.len() <= MAX_IN_MEMORY {
+            return;
+        }
+        let mut old: Vec<(u64, Key)> = self.mem.iter().filter(|(_, (t, _))| !matches!(t, Tile::Loading)).map(|(k, (_, used))| (*used, *k)).collect();
+        old.sort_unstable();
+        for (_, k) in old.into_iter().take(self.mem.len() - MAX_IN_MEMORY * 4 / 5) {
+            self.mem.remove(&k);
+        }
     }
 }
 

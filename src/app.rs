@@ -48,6 +48,25 @@ pub struct Message {
     pub paths: Vec<HeardPath>,
 }
 
+impl Message {
+    /// Most a sender's clock may run ahead of ours and still be believed.
+    const CLOCK_AHEAD: u64 = 120;
+    /// Longest a message may wait in the radio's queue and still be believed.
+    const QUEUE_DELAY: u64 = 7 * 86_400;
+
+    /// When the message was sent, as best known: the sender's timestamp, unless the sender's
+    /// clock is clearly wrong; then when it reached us. Messages wait on the radio while the
+    /// app isn't connected, so the time they reach the app can be hours late.
+    pub fn time(&self) -> u64 {
+        let ts = self.ts as u64;
+        if ts <= self.recv + Self::CLOCK_AHEAD && ts + Self::QUEUE_DELAY >= self.recv {
+            ts
+        } else {
+            self.recv
+        }
+    }
+}
+
 /// One route an incoming message took, from an overheard flood packet.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HeardPath {
@@ -59,14 +78,28 @@ pub struct HeardPath {
 }
 
 /// A route worked out for display: hops, and where the sender probably is.
+#[derive(Clone)]
 pub struct RouteView {
     pub hops: Vec<crate::route::Hop>,
-    /// Sender's own advertised position, if known.
+    /// Sender's position, if known (see `sender_source`).
     pub sender: Option<(f64, f64)>,
+    pub sender_source: SenderSource,
     pub sender_name: String,
     /// Estimated sender area when not advertised: (centre, radius km, relay it was based on).
     pub sender_area: Option<((f64, f64), f64, String)>,
     pub me: Option<(f64, f64)>,
+}
+
+/// Where a route's sender position came from.
+#[derive(Clone, PartialEq)]
+pub enum SenderSource {
+    Unknown,
+    /// The sender's own advert (a contact).
+    Advert,
+    /// A node of the same name on the public map.
+    MapSameName(String),
+    /// A node with nearly the same name on the public map (e.g. "Ann/Town/0" for "Ann/Town/s").
+    MapSimilarName(String),
 }
 
 #[derive(Default)]
@@ -588,9 +621,9 @@ impl App {
         if relay && m.iter().any(|c| c.kind == proto::ADV_REPEATER) {
             m.retain(|c| c.kind == proto::ADV_REPEATER);
         }
-        m.sort_by_key(|c| (c.kind != proto::ADV_REPEATER, std::cmp::Reverse(c.last_advert)));
+        m.sort_by_key(|c| (c.kind != proto::ADV_REPEATER, std::cmp::Reverse(c.heard())));
         if let Some(c) = m.first() {
-            return Some(Resolved { name: c.name.clone(), kind: c.kind, pubkey: c.pubkey, candidates: m.len(), from_directory: false, last_advert: c.last_advert, lat: c.lat as f32, lon: c.lon as f32 });
+            return Some(Resolved { name: c.name.clone(), kind: c.kind, pubkey: c.pubkey, candidates: m.len(), from_directory: false, last_advert: c.heard() as u32, lat: c.lat as f32, lon: c.lon as f32 });
         }
         let dir = self.directory.as_ref()?;
         let mut v: Vec<&crate::directory::DirNode> = dir.matches(prefix).iter().collect();
@@ -618,6 +651,52 @@ impl App {
         }
         let n = v[0];
         Some(Resolved { name: n.name.clone(), kind: n.kind, pubkey: n.pubkey, candidates: v.len(), from_directory: true, last_advert: n.last_advert, lat: n.lat, lon: n.lon })
+    }
+
+    /// Where a node is: its own advert (as a contact) if it gave a location, otherwise the
+    /// node directory's. The flag is true when the location came from the directory.
+    pub fn node_position(&self, pk: &[u8; 32]) -> Option<((f64, f64), bool)> {
+        if let Some(c) = self.contact(pk).filter(|c| c.lat != 0.0 || c.lon != 0.0) {
+            return Some(((c.lat, c.lon), false));
+        }
+        let n = self.directory.as_ref()?.get(pk)?;
+        (n.lat != 0.0 || n.lon != 0.0).then_some(((n.lat as f64, n.lon as f64), true))
+    }
+
+    /// A channel author's likely position from the public map: a located node with the same
+    /// name, or failing that, one whose name differs only in a short last part ("Ann/Town/0" and
+    /// "Ann/Town/s", often one person's two devices). Only if all such nodes are close together.
+    /// Returns (position, the map's name for it, same name?).
+    pub fn locate_by_name(&self, name: &str) -> Option<((f64, f64), String, bool)> {
+        fn stem(s: &str) -> String {
+            let s = s.trim().to_lowercase();
+            match s.rfind(['/', '-', '_', ' ', '.']) {
+                Some(i) if i > 0 && s.len() - i - 1 <= 2 => s[..i].trim_end().to_string(),
+                _ => s,
+            }
+        }
+        let dir = self.directory.as_ref()?;
+        let want = name.trim().to_lowercase();
+        if want.chars().count() < 4 {
+            return None;
+        }
+        let located = |n: &&crate::directory::DirNode| n.lat != 0.0 || n.lon != 0.0;
+        let pick = |m: Vec<&crate::directory::DirNode>| -> Option<((f64, f64), String)> {
+            let first = m.first()?;
+            let (la, lo) = (first.lat as f64, first.lon as f64);
+            // Several matches: only usable if they agree.
+            m.iter().all(|n| crate::directory::distance_km(la, lo, n.lat as f64, n.lon as f64) < 30.0).then(|| ((la, lo), first.name.clone()))
+        };
+        let same: Vec<_> = dir.nodes.iter().filter(located).filter(|n| n.name.trim().to_lowercase() == want).collect();
+        if !same.is_empty() {
+            return pick(same).map(|(p, n)| (p, n, true));
+        }
+        let st = stem(name);
+        if st.chars().count() < 4 {
+            return None;
+        }
+        let similar: Vec<_> = dir.nodes.iter().filter(located).filter(|n| stem(&n.name) == st).collect();
+        pick(similar).map(|(p, n)| (p, n, false))
     }
 
     /// Add a node found in the directory to the radio's contacts.
@@ -1435,7 +1514,8 @@ impl App {
 
     /// Nodes that could own a relay hash: contacts and directory entries, preferring repeaters on
     /// our radio settings.
-    fn hop_candidates(&self, hash: &[u8]) -> Vec<crate::route::Candidate> {
+    /// Nodes that might own a hop's hash. `radius_km`: how far from us the hop could plausibly be.
+    fn hop_candidates(&self, hash: &[u8], radius_km: f64) -> Vec<crate::route::Candidate> {
         use crate::route::Candidate;
         struct Raw {
             kind: u8,
@@ -1454,7 +1534,7 @@ impl App {
                 kind: c.kind,
                 cand: Candidate { name: c.name.clone(), pubkey: c.pubkey, pos: pos(c.lat, c.lon), from_directory: false },
                 // The radio's own timestamp of the last advert is the more trustworthy of the two.
-                heard: c.lastmod.max(c.last_advert) as u64,
+                heard: c.heard(),
                 radio: None,
             })
             .collect();
@@ -1483,7 +1563,7 @@ impl App {
         // distance; map entries with none are too vague to be worth offering.
         if let Some(me) = self.me.as_ref().filter(|m| m.lat != 0.0 || m.lon != 0.0) {
             narrow(&mut v, |r| match r.cand.pos {
-                Some((la, lo)) => crate::directory::distance_km(me.lat, me.lon, la, lo) < 300.0,
+                Some((la, lo)) => crate::directory::distance_km(me.lat, me.lon, la, lo) < radius_km,
                 None => !r.cand.from_directory,
             });
         }
@@ -1493,12 +1573,34 @@ impl App {
         v.into_iter().map(|r| r.cand).collect()
     }
 
+    /// Changes whenever something a route's solution depends on does: contacts, the node
+    /// directory or our own position and radio settings.
+    pub fn route_stamp(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| h = (h ^ v).wrapping_mul(0x100_0000_01b3);
+        for c in &self.contacts {
+            mix(u64::from_le_bytes(c.pubkey[..8].try_into().unwrap()) ^ c.lat.to_bits() ^ c.lon.to_bits().rotate_left(7) ^ c.lastmod as u64);
+        }
+        if let Some(d) = &self.directory {
+            mix(d.fetched ^ d.nodes.len() as u64);
+        }
+        if let Some(me) = &self.me {
+            mix(me.lat.to_bits() ^ me.lon.to_bits().rotate_left(3) ^ (me.freq_khz as u64) << 1 ^ me.sf as u64);
+        }
+        // Candidates depend on how recently nodes were heard: refresh hourly.
+        mix(now() / 3600);
+        h
+    }
+
     /// Name the hops of a route, resolving shared hashes geographically.
     pub fn route_hops(&self, p: &HeardPath, sender: Option<(f64, f64)>) -> Vec<crate::route::Hop> {
         let me = self.me.as_ref().filter(|s| s.lat != 0.0 || s.lon != 0.0).map(|s| (s.lat, s.lon));
         let sz = (p.hash_size as usize).max(1);
         let hashes: Vec<Vec<u8>> = p.hashes.chunks(sz).map(|h| h.to_vec()).collect();
-        let cands = hashes.iter().map(|h| self.hop_candidates(h)).collect();
+        // A hop k links from us is at most k long links away (and at least near enough for the
+        // last one to reach us): early hops of long routes may be far off, late ones can't be.
+        let n = hashes.len();
+        let cands = hashes.iter().enumerate().map(|(i, h)| self.hop_candidates(h, ((n - i) as f64 * 60.0).clamp(100.0, 600.0))).collect();
         crate::route::solve(&hashes, cands, sender, me)
     }
 
@@ -1511,11 +1613,18 @@ impl App {
             ChatKey::Contact(pk) => self.contact(&pk),
             ChatKey::Channel(_) => self.contact_by_name(&m.author),
         };
-        let sender = sender_contact.and_then(|c| pos(c.lat, c.lon));
         let sender_name = match key {
             ChatKey::Contact(pk) => self.name_of(&pk),
             ChatKey::Channel(_) => if m.author.is_empty() { "sender".into() } else { m.author.clone() },
         };
+        let mut sender_source = SenderSource::Unknown;
+        let mut sender = sender_contact.and_then(|c| pos(c.lat, c.lon));
+        if sender.is_some() {
+            sender_source = SenderSource::Advert;
+        } else if let (ChatKey::Channel(_), Some((p, name, exact))) = (key, self.locate_by_name(&m.author)) {
+            sender = Some(p);
+            sender_source = if exact { SenderSource::MapSameName(name) } else { SenderSource::MapSimilarName(name) };
+        }
         let me = self.me.as_ref().and_then(|s| pos(s.lat, s.lon));
         let hops = self.route_hops(p, sender);
         let sender_area = if sender.is_some() {
@@ -1523,7 +1632,7 @@ impl App {
         } else {
             hops.first().and_then(|h| h.chosen.as_ref()).and_then(|c| c.pos.map(|pp| (pp, crate::route::SENDER_RANGE_KM, c.name.clone())))
         };
-        RouteView { hops, sender, sender_name, sender_area, me }
+        RouteView { hops, sender, sender_source, sender_name, sender_area, me }
     }
 
     // ------------------------------------------------------------ delivery tracking
@@ -2849,5 +2958,65 @@ mod tests {
         assert_eq!(url_decode("a%20b+c%2Fd"), "a b c/d");
         assert_eq!(url_decode(&url_encode("Hello #mesh/1")), "Hello #mesh/1");
         assert_eq!(url_decode("100%"), "100%");
+    }
+
+    #[test]
+    fn message_time_trusts_the_sender_unless_its_clock_is_off() {
+        let m = |ts: u32, recv: u64| Message {
+            id: 1,
+            out: false,
+            ts,
+            recv,
+            author: String::new(),
+            text: String::new(),
+            status: Status::Received,
+            txt_type: 0,
+            snr: None,
+            path_len: 0,
+            ack: 0,
+            attempt: 0,
+            deadline: None,
+            repeats: Vec::new(),
+            paths: Vec::new(),
+        };
+        let recv = 1_800_000_000;
+        // Waited ten minutes on the radio before the app fetched it: show when it was sent.
+        assert_eq!(m(recv as u32 - 600, recv).time(), recv - 600);
+        // Sender's clock years behind, or well ahead: show when it arrived.
+        assert_eq!(m(1_000_000, recv).time(), recv);
+        assert_eq!(m(recv as u32 + 3600, recv).time(), recv);
+    }
+
+    /// Replays a real 22-hop, 1-byte route (a "Good morning from Blackpool" post heard in
+    /// London) against the real node directory plus approximations of the receiver's London
+    /// contacts that aren't on the public map. Needs a downloaded directory, so not run by
+    /// default: `MC_TEST_DIR=<data dir> cargo test --release real_blackpool -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn real_blackpool_route() {
+        let mut app = test_app();
+        let dir = std::env::var("MC_TEST_DIR").expect("MC_TEST_DIR");
+        unsafe { std::env::set_var("XDG_DATA_HOME", std::path::Path::new(&dir).parent().unwrap()) };
+        app.directory = crate::directory::Directory::load();
+        assert!(app.directory.is_some(), "no directory in {dir}");
+        if let Some(me) = app.me.as_mut() {
+            (me.lat, me.lon, me.freq_khz, me.bw_hz, me.sf) = (51.546, -0.238, 869_618, 62_500, 8);
+        }
+        let now = util::now() as u32;
+        for (first, name, lat, lon) in [(0xd0u8, "LDN_SE18_Rep", 51.48, 0.07), (0xc1, "LoRa-Loft", 51.46, -0.12), (0x98, "LON-SW12 Balham RP", 51.445, -0.15), (0x72, "Bolverk Repeater", 0.0, 0.0)] {
+            let mut pk = [0x5Au8; 32];
+            pk[0] = first;
+            app.contacts.push(Contact { pubkey: pk, kind: proto::ADV_REPEATER, flags: 0, out_path_len: 0, out_path: [0; 64], name: name.into(), last_advert: now, lat, lon, lastmod: now });
+        }
+        let hashes = util::unhex("18e3d0aa6b70c198724157e40682a68d7bbb8b34e514").unwrap();
+        let found = app.locate_by_name("LiBi/Blackpool/0");
+        eprintln!("sender by name: {found:?}");
+        let t = std::time::Instant::now();
+        let hops = app.route_hops(&HeardPath { hashes, hash_size: 1, snr: 0.0 }, found.map(|f| f.0));
+        eprintln!("solved in {:?}", t.elapsed());
+        for h in &hops {
+            let c = h.chosen.as_ref();
+            eprintln!("{} {:<28} {:?} {:?}", util::hex(&h.hash), c.map(|c| c.name.as_str()).unwrap_or("?"), c.and_then(|c| c.pos), h.confidence);
+        }
     }
 }

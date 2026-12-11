@@ -8,6 +8,8 @@ use eframe::egui::{self, Align, Color32, Layout, RichText, ScrollArea};
 use std::collections::{HashMap, HashSet};
 
 mod admin;
+mod map;
+mod map_page;
 use admin::ManageTab;
 use std::sync::Arc;
 
@@ -117,9 +119,13 @@ pub struct Gui {
     route_sel: usize,
     /// Message details shown in their own OS window.
     info_popped: bool,
-    /// Route map view the user has zoomed/panned: (message id, route, zoom, centre in zoom-0
-    /// world pixels, scroll accumulated towards the next zoom step).
-    map_view: Option<(u64, usize, u8, (f64, f64), f32)>,
+    /// Maps the user has zoomed or panned, by map (e.g. "route-<message>-<route>").
+    map_states: HashMap<String, map::MapState>,
+    /// The last route worked out: (message id, route, inputs' stamp) and the result.
+    route_cache: Option<((u64, usize, u64), crate::app::RouteView)>,
+    /// The Map page is shown in place of the chat.
+    show_map: bool,
+    map_page: map_page::MapPage,
     route: Option<RouteForm>,
     /// Node whose Manage window is open.
     manage: Option<[u8; 32]>,
@@ -135,7 +141,11 @@ const MAX_TEXT: usize = 150;
 
 impl Gui {
     pub fn new(cc: &eframe::CreationContext) -> Gui {
-        let ctx = cc.egui_ctx.clone();
+        Gui::with_context(&cc.egui_ctx)
+    }
+
+    fn with_context(egui_ctx: &egui::Context) -> Gui {
+        let ctx = egui_ctx.clone();
         let app = App::new(Arc::new(move || ctx.request_repaint()));
         let pin = app.settings.get("ble_pin").unwrap_or("123456").to_string();
         let filter = match app.settings.get("contact_filter") {
@@ -146,10 +156,10 @@ impl Gui {
             _ => Filter::All,
         };
         let favourites_only = app.settings.get("favourites_only") == Some("1");
-        let tiles_ctx = cc.egui_ctx.clone();
+        let tiles_ctx = egui_ctx.clone();
         let mut gui = Gui {
             tiles: crate::tiles::Tiles::new(Arc::new(move || tiles_ctx.request_repaint())),
-            fonts: crate::fonts::Fonts::install(&cc.egui_ctx),
+            fonts: crate::fonts::Fonts::install(egui_ctx),
             font_check: (usize::MAX, 0, 0, 0, 0),
             app,
             show_connect: true,
@@ -175,7 +185,10 @@ impl Gui {
             info: None,
             route_sel: 0,
             info_popped: false,
-            map_view: None,
+            map_states: HashMap::new(),
+            show_map: false,
+            route_cache: None,
+            map_page: Default::default(),
             route: None,
             manage: None,
             manage_tab: ManageTab::Overview,
@@ -313,6 +326,9 @@ impl Gui {
                 if r.clicked() {
                     self.show_about = !self.show_about;
                 }
+                if ui.selectable_label(self.show_map, "🗺 Map").on_hover_text("Your contacts and the public node map").clicked() {
+                    self.show_map = !self.show_map;
+                }
                 if ui.button("📜 Log").clicked() {
                     self.show_log = !self.show_log;
                 }
@@ -423,13 +439,13 @@ impl Gui {
                 .collect();
             let activity = |c: &Contact| {
                 let m = self.app.chats.get(&ChatKey::Contact(c.pubkey)).map(|ch| ch.last_time()).unwrap_or(0);
-                m.max(c.last_advert as u64)
+                m.max(c.heard())
             };
             list.sort_by_key(|c| (!c.is_favourite(), std::cmp::Reverse(activity(c))));
             let rows: Vec<(ChatKey, &'static str, String, String)> = list
                 .iter()
                 .map(|c| {
-                    let sub = if self.app.is_key_blocked(&c.pubkey) { "blocked".to_string() } else { util::ago(c.last_advert as u64) };
+                    let sub = if self.app.is_key_blocked(&c.pubkey) { "blocked".to_string() } else { util::ago(c.heard()) };
                     (ChatKey::Contact(c.pubkey), icon(c.kind), format!("{}{}", if c.is_favourite() { "★ " } else { "" }, c.name), sub)
                 })
                 .collect();
@@ -651,6 +667,7 @@ impl Gui {
             }
         }
         self.app.selected = Some(key);
+        self.show_map = false;
         if let Some(c) = self.app.chats.get_mut(&key) {
             c.unread = 0;
         }
@@ -690,7 +707,7 @@ impl Gui {
                             "{} · {} · heard {} · {}",
                             proto::type_name(c.kind),
                             c.route_text(),
-                            util::ago(c.last_advert as u64),
+                            util::ago(c.heard()),
                             hex(&pk[..6])
                         ))
                         .small()
@@ -769,7 +786,7 @@ impl Gui {
                 if !m.out && (is_channel || room) && self.app.is_name_blocked(&m.author) {
                     continue;
                 }
-                let day = util::fmt_time(m.recv);
+                let day = util::fmt_time(m.time());
                 let day = day.split(' ').next().unwrap_or("").to_string();
                 if day.contains('-') && day != last_day {
                     ui.vertical_centered(|ui| ui.label(RichText::new(&day).small().color(Color32::GRAY)));
@@ -1045,7 +1062,7 @@ impl Gui {
             egui::CollapsingHeader::new(format!("Neighbours ({} of {total}, {})", list.len(), util::fmt_time(at))).id_salt("neigh").default_open(true).show(ui, |ui| {
                 let prefixes: Vec<Vec<u8>> = list.iter().map(|n| n.prefix.clone()).collect();
                 egui::Grid::new("neighgrid").num_columns(3).spacing([16.0, 2.0]).striped(true).show(ui, |ui| {
-                    for n in list {
+                    for n in &list {
                         self.node_name_cell(ui, &n.prefix);
                         ui.label(format!("{:+.1} dB", n.snr));
                         ui.label(RichText::new(util::ago(util::now().saturating_sub(n.heard_secs_ago as u64))).color(Color32::GRAY));
@@ -1053,6 +1070,9 @@ impl Gui {
                     }
                 });
                 self.directory_hint(ui, &prefixes);
+                egui::CollapsingHeader::new("Map").id_salt("neigh_map").default_open(true).show(ui, |ui| {
+                    self.neighbours_map(ui, c.pubkey, &list);
+                });
             });
         }
     }
@@ -1904,7 +1924,16 @@ impl Gui {
             });
         }
         let sel = self.route_sel.min(m.paths.len() - 1);
-        let rv = self.app.route_view(key, m, &m.paths[sel]);
+        // Solving a long route takes a few milliseconds: do it once, not every frame.
+        let stamp = self.app.route_stamp();
+        let rv = match &self.route_cache {
+            Some((k, rv)) if *k == (m.id, sel, stamp) => rv.clone(),
+            _ => {
+                let rv = self.app.route_view(key, m, &m.paths[sel]);
+                self.route_cache = Some(((m.id, sel, stamp), rv.clone()));
+                rv
+            }
+        };
         let mut prev = rv.sender.or(rv.sender_area.as_ref().map(|a| a.0));
         // A leg's distance, flagged when it is too long for the radio links it spans.
         let leg = |ui: &mut egui::Ui, a: Option<(f64, f64)>, b: Option<(f64, f64)>, links: u32| match (a, b) {
@@ -1929,7 +1958,23 @@ impl Gui {
             ui.label(RichText::new("From").color(Color32::GRAY));
             ui.label("");
             ui.label(&rv.sender_name);
-            ui.label(RichText::new(if rv.sender.is_some() { "advertised location" } else { "location not advertised" }).small().color(Color32::GRAY));
+            {
+                use crate::app::SenderSource;
+                let (txt, tip) = match &rv.sender_source {
+                    SenderSource::Advert => ("advertised location".to_string(), None),
+                    SenderSource::Unknown => ("location not advertised".to_string(), None),
+                    SenderSource::MapSameName(n) => ("located via the public map".to_string(), Some(format!("Not in your contacts with a location, but map.meshcore.io lists a node named \"{n}\" here."))),
+                    SenderSource::MapSimilarName(n) => (
+                        format!("guessed: near \"{n}\" (map)"),
+                        Some(format!("Not in your contacts with a location. map.meshcore.io lists \"{n}\", whose name differs only at the end (often the same person's other device), so the route is assumed to start near it.")),
+                    ),
+                };
+                let col = if matches!(rv.sender_source, SenderSource::MapSimilarName(_)) { Color32::from_rgb(230, 150, 90) } else { Color32::GRAY };
+                let r = ui.label(RichText::new(txt).small().color(col));
+                if let Some(t) = tip {
+                    r.on_hover_text(t);
+                }
+            }
             ui.label("");
             ui.end_row();
             for (i, h) in rv.hops.iter().enumerate() {
@@ -2011,6 +2056,11 @@ impl Gui {
             ui.label(RichText::new("Tip: set your own location (Settings › Node) for better guesses near the end of the route.").small().color(Color32::GRAY));
         }
         self.route_map(ui, &rv, (m.id, sel));
+        self.tiles_checkbox(ui);
+    }
+
+    /// The "OpenStreetMap background" switch shown with every map (one setting for all).
+    pub(super) fn tiles_checkbox(&mut self, ui: &mut egui::Ui) {
         let mut on = self.app.settings.get("map_tiles") == Some("1");
         if ui
             .checkbox(&mut on, "OpenStreetMap background")
@@ -2021,13 +2071,89 @@ impl Gui {
         }
     }
 
-    /// Route map: sender (or estimated area), each located hop and us, in Web Mercator, optionally
-    /// over OpenStreetMap tiles.
+    /// Map of a repeater's neighbours: a line to each, coloured by how well the repeater hears it.
+    pub(super) fn neighbours_map(&mut self, ui: &mut egui::Ui, pk: [u8; 32], list: &[proto::Neighbour]) {
+        use map::{Line, Pin};
+        let white = egui::Stroke::new(1.5, Color32::WHITE);
+        let centre = self.app.node_position(&pk).map(|p| p.0);
+        let mut nodes: Vec<(String, (f64, f64), f32, String)> = Vec::new();
+        let mut unplaced = 0;
+        for n in list {
+            let r = self.app.resolve(&n.prefix, false);
+            let pos = r.as_ref().and_then(|r| self.app.node_position(&r.pubkey)).map(|p| p.0);
+            match (r, pos) {
+                (Some(r), Some(pos)) => {
+                    let src = if r.from_directory { "map.meshcore.io" } else { "your contacts" };
+                    nodes.push((r.name, pos, n.snr, format!("{} ago, from {src}", util::ago(util::now().saturating_sub(n.heard_secs_ago as u64)).trim_end_matches(" ago"))));
+                }
+                _ => unplaced += 1,
+            }
+        }
+        if nodes.is_empty() {
+            ui.label(RichText::new("None of these neighbours has a known location, so there is nothing to map.").small().color(Color32::GRAY));
+            return;
+        }
+        let snr_col = |snr: f32| match snr {
+            s if s >= 5.0 => Color32::from_rgb(70, 190, 100),
+            s if s >= -5.0 => Color32::from_rgb(220, 190, 60),
+            s if s >= -10.0 => Color32::from_rgb(235, 135, 50),
+            _ => Color32::from_rgb(215, 70, 60),
+        };
+        let name = self.app.contact(&pk).map(|c| c.name.clone()).unwrap_or_else(|| "this repeater".into());
+        let mut pins = Vec::new();
+        let mut lines = Vec::new();
+        let mut fit: Vec<(f64, f64)> = nodes.iter().map(|n| n.1).collect();
+        if let Some(c) = centre {
+            pins.push(Pin { label: Some(name.clone()), force_label: true, ..Pin::new(c.0, c.1, 7.0, Color32::from_rgb(40, 120, 230), white) });
+            fit.push(c);
+            for n in &nodes {
+                lines.push(Line::new(c, n.1, egui::Stroke::new(2.5, snr_col(n.2))));
+            }
+        }
+        for n in &nodes {
+            pins.push(Pin { label: Some(format!("{} {:+.1}", n.0, n.2)), ..Pin::new(n.1 .0, n.1 .1, 5.0, snr_col(n.2), white) });
+        }
+        let w = ui.available_width().max(220.0);
+        let h = (w * 0.6).clamp(220.0, 420.0);
+        let key = format!("neigh-{}", hex(&pk[..6]));
+        let tiles_on = self.app.settings.get("map_tiles") == Some("1");
+        let mut st = self.map_states.get(&key).copied();
+        let out = map::show(ui, &mut self.tiles, tiles_on, &mut st, egui::vec2(w, h), &fit, &pins, &lines, &[], &|_| None);
+        self.set_map_state(key, st);
+        // Pin 0 is the repeater when it is placed; the rest follow `nodes`.
+        if let Some(i) = out.hovered {
+            let first = if centre.is_some() { 1 } else { 0 };
+            let tip = match i.checked_sub(first) {
+                None => format!("{name} (the repeater)"),
+                Some(j) => {
+                    let n = &nodes[j];
+                    let d = centre.map(|c| format!(", {:.0} km away", crate::directory::distance_km(c.0, c.1, n.1 .0, n.1 .1))).unwrap_or_default();
+                    format!("{}\nHeard at {:+.1} dB{d}\nLast heard {}", n.0, n.2, n.3)
+                }
+            };
+            egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), egui::Id::new("neigh_tip"), egui::PopupAnchor::Pointer).show(|ui| {
+                ui.label(tip);
+            });
+        }
+        let mut note = String::from("Line colour: how well the repeater hears each neighbour (green ≥ +5 dB, yellow, orange, red < −10 dB).");
+        if centre.is_none() {
+            note += " The repeater's own location isn't known, so no lines are drawn.";
+        }
+        if unplaced > 0 {
+            note += &format!(" {unplaced} neighbour{} without a known location {} not shown.", if unplaced == 1 { "" } else { "s" }, if unplaced == 1 { "is" } else { "are" });
+        }
+        ui.label(RichText::new(note).small().color(Color32::GRAY));
+        self.tiles_checkbox(ui);
+    }
+
+    /// Route map: sender (or estimated area), each located hop and us, with the links between.
     fn route_map(&mut self, ui: &mut egui::Ui, rv: &crate::app::RouteView, view_key: (u64, usize)) {
-        use crate::tiles::{metres_per_pixel, project, ATTRIBUTION};
+        use map::{Area, Line, Pin};
+        let white = egui::Stroke::new(1.5, Color32::WHITE);
         let mut pts: Vec<(String, (f64, f64), Color32)> = Vec::new();
         if let Some(s) = rv.sender {
-            pts.push((rv.sender_name.clone(), s, Color32::from_rgb(240, 140, 40)));
+            let guessed = matches!(rv.sender_source, crate::app::SenderSource::MapSimilarName(_));
+            pts.push((if guessed { format!("≈ {}", rv.sender_name) } else { rv.sender_name.clone() }, s, Color32::from_rgb(240, 140, 40)));
         } else if let Some((c, _, _)) = &rv.sender_area {
             pts.push((format!("≈ {}", rv.sender_name), *c, Color32::from_rgb(240, 140, 40)));
         }
@@ -2049,146 +2175,53 @@ impl Gui {
         if pts.len() < 2 {
             return;
         }
-        let tiles_on = self.app.settings.get("map_tiles") == Some("1");
+        let lines: Vec<Line> = pts
+            .windows(2)
+            .enumerate()
+            .map(|(i, w)| {
+                let (a, b) = (w[0].1, w[1].1);
+                let per_link = crate::directory::distance_km(a.0, a.1, b.0, b.1) / links[i + 1].max(1) as f64;
+                if per_link > crate::route::IMPLAUSIBLE_LINK_KM {
+                    // Too far for the radio links between: probably a misidentified hop.
+                    Line { dashed: true, ..Line::new(a, b, egui::Stroke::new(2.0, Color32::from_rgb(210, 70, 60))) }
+                } else {
+                    Line::new(a, b, egui::Stroke::new(2.0, Color32::from_rgb(90, 90, 90)))
+                }
+            })
+            .collect();
+        let pins: Vec<Pin> = pts
+            .iter()
+            .rev()
+            .map(|(name, (la, lo), col)| Pin { label: Some(name.clone()), force_label: true, ..Pin::new(*la, *lo, 5.0, *col, white) })
+            .collect();
+        let areas: Vec<Area> = rv
+            .sender_area
+            .iter()
+            .filter(|_| rv.sender.is_none())
+            .map(|(c, r, _)| Area { centre: *c, radius_km: *r, colour: Color32::from_rgb(240, 140, 40) })
+            .collect();
+        let mut fit: Vec<(f64, f64)> = pts.iter().map(|p| p.1).collect();
+        fit.extend(areas.iter().map(|a| a.centre));
         // Grow with the window: full width, about 5:3, but leave room for the hop list above.
         let w = ui.available_width().max(220.0);
         let win_h = ui.ctx().content_rect().height();
         let h = (w * 0.6).clamp(220.0, (win_h * 0.75).max(220.0));
-        let size = egui::vec2(w, h);
-        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 6.0, ui.visuals().extreme_bg_color);
-        // Fit the points (and the sender area) at the largest zoom that shows them all.
-        let area = rv.sender_area.as_ref().filter(|_| rv.sender.is_none());
-        let world: Vec<(f64, f64)> = pts.iter().map(|(_, (la, lo), _)| project(*la, *lo)).collect();
-        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-        for (x, y) in &world {
-            (x0, y0, x1, y1) = (x0.min(*x), y0.min(*y), x1.max(*x), y1.max(*y));
-        }
-        let mid_lat = pts.iter().map(|p| p.1 .0).sum::<f64>() / pts.len() as f64;
-        let fit_zoom = (2..=16u8)
-            .rev()
-            .find(|z| {
-                let n = (1u64 << z) as f64;
-                let pad = area.map(|a| a.1 * 1000.0 / metres_per_pixel(mid_lat, *z)).unwrap_or(0.0);
-                (x1 - x0) * n + 2.0 * pad < rect.width() as f64 - 60.0 && (y1 - y0) * n + 2.0 * pad < rect.height() as f64 - 50.0
-            })
-            .unwrap_or(2);
-        let fit_centre = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
-        // The user's own zoom/pan for this message and route, if any (double-click resets it).
-        if resp.double_clicked() || self.map_view.map(|v| (v.0, v.1) != view_key).unwrap_or(false) {
-            self.map_view = None;
-        }
-        let (mut zoom, mut centre, mut acc) = self.map_view.map(|v| (v.2, v.3, v.4)).unwrap_or((fit_zoom, fit_centre, 0.0));
-        let mut changed = false;
-        if resp.dragged() {
-            let d = resp.drag_delta();
-            let n = (1u64 << zoom) as f64;
-            centre = (centre.0 - d.x as f64 / n, centre.1 - d.y as f64 / n);
-            changed = true;
-        }
-        if resp.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll != 0.0 {
-                // The map uses the wheel for zooming: don't also scroll the window around it.
-                ui.input_mut(|i| {
-                    i.smooth_scroll_delta = egui::Vec2::ZERO;
-                });
-                acc += scroll;
-                changed = true;
-                let step = if acc >= 40.0 { 1 } else if acc <= -40.0 { -1 } else { 0 };
-                let new_zoom = (zoom as i32 + step).clamp(2, 18) as u8;
-                if step != 0 {
-                    acc = 0.0;
-                }
-                if new_zoom != zoom {
-                    // Keep the point under the mouse pointer where it is.
-                    if let Some(p) = resp.hover_pos() {
-                        let (dx, dy) = ((p.x - rect.center().x) as f64, (p.y - rect.center().y) as f64);
-                        let (n0, n1) = ((1u64 << zoom) as f64, (1u64 << new_zoom) as f64);
-                        let under = (centre.0 + dx / n0, centre.1 + dy / n0);
-                        centre = (under.0 - dx / n1, under.1 - dy / n1);
-                    }
-                    zoom = new_zoom;
-                }
+        let key = format!("route-{}-{}", view_key.0, view_key.1);
+        let tiles_on = self.app.settings.get("map_tiles") == Some("1");
+        let mut st = self.map_states.get(&key).copied();
+        map::show(ui, &mut self.tiles, tiles_on, &mut st, egui::vec2(w, h), &fit, &pins, &lines, &areas, &|_| None);
+        self.set_map_state(key, st);
+    }
+
+    fn set_map_state(&mut self, key: String, st: Option<map::MapState>) {
+        match st {
+            Some(st) => {
+                self.map_states.insert(key, st);
+            }
+            None => {
+                self.map_states.remove(&key);
             }
         }
-        if changed {
-            self.map_view = Some((view_key.0, view_key.1, zoom, centre, acc));
-        }
-        let n = (1u64 << zoom) as f64;
-        let (cx, cy) = (centre.0 * n, centre.1 * n); // centre, in zoom-level pixels
-        let to_screen = |(x, y): (f64, f64)| egui::pos2(rect.center().x + (x * n - cx) as f32, rect.center().y + (y * n - cy) as f32);
-        if tiles_on {
-            let (left, top) = (cx - rect.width() as f64 / 2.0, cy - rect.height() as f64 / 2.0);
-            let max = (1u64 << zoom) as i64;
-            let (tx0, ty0) = ((left / 256.0).floor() as i64, (top / 256.0).floor() as i64);
-            let (tx1, ty1) = (((left + rect.width() as f64) / 256.0).floor() as i64, ((top + rect.height() as f64) / 256.0).floor() as i64);
-            for ty in ty0.max(0)..=ty1.min(max - 1) {
-                for tx in tx0..=tx1 {
-                    let wx = tx.rem_euclid(max) as u32;
-                    let r = egui::Rect::from_min_size(
-                        egui::pos2(rect.left() + (tx as f64 * 256.0 - left) as f32, rect.top() + (ty as f64 * 256.0 - top) as f32),
-                        egui::vec2(256.0, 256.0),
-                    );
-                    if let Some(t) = self.tiles.get(ui.ctx(), (zoom, wx, ty as u32)) {
-                        painter.image(t.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-                    }
-                }
-            }
-        }
-        let text_col = if tiles_on { Color32::BLACK } else { ui.visuals().text_color() };
-        if let Some((c, r, _)) = area {
-            let radius = (r * 1000.0 / metres_per_pixel(c.0, zoom)) as f32;
-            painter.circle(to_screen(project(c.0, c.1)), radius, Color32::from_rgba_unmultiplied(240, 140, 40, 40), egui::Stroke::new(1.5, Color32::from_rgb(240, 140, 40)));
-        }
-        for (i, w) in world.windows(2).enumerate() {
-            let (a, b) = (pts[i].1, pts[i + 1].1);
-            let per_link = crate::directory::distance_km(a.0, a.1, b.0, b.1) / links[i + 1].max(1) as f64;
-            if per_link > crate::route::IMPLAUSIBLE_LINK_KM {
-                // Too far for the radio links between: probably a misidentified hop.
-                let stroke = egui::Stroke::new(2.0, Color32::from_rgb(210, 70, 60));
-                painter.extend(egui::Shape::dashed_line(&[to_screen(w[0]), to_screen(w[1])], stroke, 8.0, 6.0));
-                continue;
-            }
-            painter.line_segment([to_screen(w[0]), to_screen(w[1])], egui::Stroke::new(2.0, Color32::from_rgb(90, 90, 90)));
-        }
-        for ((label, _, col), w) in pts.iter().zip(&world) {
-            let s = to_screen(*w);
-            painter.circle(s, 5.0, *col, egui::Stroke::new(1.5, Color32::WHITE));
-            let font = egui::FontId::proportional(11.0);
-            let galley = painter.layout_no_wrap(label.clone(), font, text_col);
-            let at = s + egui::vec2(7.0, -7.0 - galley.size().y);
-            if tiles_on {
-                painter.rect_filled(egui::Rect::from_min_size(at, galley.size()).expand(2.0), 3.0, Color32::from_rgba_unmultiplied(255, 255, 255, 200));
-            }
-            painter.galley(at, galley, text_col);
-        }
-        if resp.hovered() {
-            let hint = "scroll: zoom · drag: move · double-click: fit";
-            let t = painter.layout_no_wrap(hint.into(), egui::FontId::proportional(10.0), text_col);
-            let at = rect.left_top() + egui::vec2(6.0, 5.0);
-            if tiles_on {
-                painter.rect_filled(egui::Rect::from_min_size(at, t.size()).expand(2.0), 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 210));
-            }
-            painter.galley(at, t, text_col);
-        }
-        // Scale bar and attribution.
-        // Latitude at the centre of the view (inverse Web Mercator), for the scale bar.
-        let view_lat = (std::f64::consts::PI * (1.0 - 2.0 * centre.1 / 256.0)).sinh().atan().to_degrees();
-        let mpp = metres_per_pixel(view_lat, zoom);
-        let km = [0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0].into_iter().find(|km| km * 1000.0 / mpp > 50.0).unwrap_or(2000.0);
-        let len = (km * 1000.0 / mpp) as f32;
-        let a = rect.left_bottom() + egui::vec2(10.0, -12.0);
-        if tiles_on {
-            painter.rect_filled(egui::Rect::from_min_max(a - egui::vec2(4.0, 8.0), a + egui::vec2(len + 50.0, 8.0)), 3.0, Color32::from_rgba_unmultiplied(255, 255, 255, 200));
-            let t = painter.layout_no_wrap(ATTRIBUTION.into(), egui::FontId::proportional(10.0), Color32::from_gray(40));
-            let at = rect.right_bottom() - t.size() - egui::vec2(4.0, 3.0);
-            painter.rect_filled(egui::Rect::from_min_size(at, t.size()).expand(2.0), 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 210));
-            painter.galley(at, t, Color32::from_gray(40));
-        }
-        painter.line_segment([a, a + egui::vec2(len, 0.0)], egui::Stroke::new(2.0, text_col));
-        painter.text(a + egui::vec2(len + 4.0, 0.0), egui::Align2::LEFT_CENTER, format!("{km} km"), egui::FontId::proportional(10.0), text_col);
     }
 
     fn info_window(&mut self, ctx: &egui::Context) {
@@ -2260,7 +2293,7 @@ impl Gui {
             rows.push(("Author", m.author.clone()));
         }
         rows.push(("Sender timestamp", util::fmt_full(m.ts as u64)));
-        rows.push((if m.out { "Sent at" } else { "Received at" }, util::fmt_full(m.recv)));
+        rows.push((if m.out { "Sent at" } else { "Reached this app" }, util::fmt_full(m.recv)));
         if !m.out {
             rows.push(("Route", if m.path_len == 0xFF { "direct".into() } else { format!("{} hop(s), flood", m.path_len & 63) }));
             if let Some(snr) = m.snr {
@@ -2532,6 +2565,7 @@ impl eframe::App for Gui {
         }
         egui::Panel::left("side").resizable(true).default_size(280.0).size_range(200.0..=480.0).show(ui, |ui| self.sidebar(ui));
         egui::CentralPanel::default().show(ui, |ui| match self.app.selected {
+            _ if self.show_map => self.map_page(ui),
             Some(k) => self.chat_view(ui, k),
             None => self.home(ui),
         });
@@ -2597,7 +2631,7 @@ fn bubble(ui: &mut egui::Ui, m: &Message, mono: bool, show_author: bool, app: &A
                     t = t.monospace();
                 }
                 ui.add(egui::Label::new(t).wrap().selectable(true));
-                let mut meta = util::fmt_time(m.recv);
+                let mut meta = util::fmt_time(m.time());
                 if !m.out {
                     if m.path_len == 0xFF {
                         meta += " · direct";
@@ -2632,7 +2666,15 @@ fn bubble(ui: &mut egui::Ui, m: &Message, mono: bool, show_author: bool, app: &A
                         meta += &format!(" · retry {}", m.attempt);
                     }
                 }
-                ui.label(RichText::new(meta).small().color(Color32::GRAY));
+                let r = ui.label(RichText::new(meta).small().color(Color32::GRAY));
+                // Say when a message reached the app well after it was sent (it waited on the radio).
+                if !m.out && m.recv > m.time() + 60 {
+                    r.on_hover_text(format!(
+                        "Sent {} (sender's clock)\nReached this app {} – it waited on your radio until the app fetched it",
+                        util::fmt_full(m.time()),
+                        util::fmt_full(m.recv)
+                    ));
+                }
             });
         });
         // Frames only sense hover; make the whole bubble respond to right-clicks.
@@ -2784,5 +2826,74 @@ mod tests {
             assert!(texts.iter().any(|t| t == want), "menu item {want:?} missing; painted: {texts:?}");
         }
         assert!(!texts.iter().any(|t| t == "Send again"), "incoming message must not offer resend");
+    }
+
+    /// Draw the Map page over a directory of `nodes` synthetic nodes; returns the circles
+    /// painted and the slowest redraw.
+    fn map_page_frames(nodes: usize, zoom_in: bool) -> (usize, std::time::Duration) {
+        use crate::directory::{DirNode, Directory};
+        unsafe { std::env::set_var("XDG_DATA_HOME", std::env::temp_dir().join("mc-ui-test")) };
+        let ctx = egui::Context::default();
+        let mut gui = Gui::with_context(&ctx);
+        gui.app.me = Some(proto::SelfInfo { lat: 51.5, lon: -0.1, freq_khz: 869_618, bw_hz: 62_500, sf: 8, ..Default::default() });
+        // Spread over Europe, heard over the last two years.
+        let mut x: u64 = 12345;
+        let mut rnd = || {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let now = util::now();
+        let mut list: Vec<DirNode> = (0..nodes)
+            .map(|i| {
+                let mut pubkey = [0u8; 32];
+                pubkey[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                pubkey[8] = 1;
+                DirNode {
+                    pubkey,
+                    kind: 1 + (i % 4) as u8,
+                    name: format!("Node {i}"),
+                    lat: (40.0 + rnd() * 20.0) as f32,
+                    lon: (-8.0 + rnd() * 30.0) as f32,
+                    last_advert: (now - (rnd() * 700.0 * 86_400.0) as u64) as u32,
+                    freq_khz: 869_618,
+                    bw_hz: 62_500,
+                    sf: 8,
+                    cr: 5,
+                }
+            })
+            .collect();
+        list.sort_by(|a, b| a.pubkey.cmp(&b.pubkey));
+        gui.app.directory = Some(Directory { nodes: list, fetched: now });
+        gui.app.settings.set("map_age", "0");
+        gui.show_map = true;
+        let zoom = if zoom_in { 10 } else { 4 };
+        gui.map_states.insert("page".into(), map::MapState::at(50.0, 7.0, zoom));
+        let mut circles = 0;
+        let mut slowest = std::time::Duration::ZERO;
+        for f in 0..4 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))), ..Default::default() };
+            let t = std::time::Instant::now();
+            let out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| gui.map_page(ui));
+            });
+            let _ = ctx.tessellate(out.shapes.clone(), 1.0);
+            // The first frame builds the page's node list; later ones show the cost of a redraw.
+            if f > 0 {
+                slowest = slowest.max(t.elapsed());
+            }
+            circles = out.shapes.iter().filter(|c| matches!(c.shape, egui::Shape::Circle(_))).count();
+        }
+        (circles, slowest)
+    }
+
+    #[test]
+    fn map_page_thins_a_large_directory() {
+        let (circles, slowest) = map_page_frames(80_000, false);
+        eprintln!("map page, 80k nodes, whole view: {circles} circles, slowest frame {slowest:?}");
+        // Thinned to about one pin per 5×5 px cell of the map, far fewer than 80k.
+        assert!(circles > 1000 && circles < 40_000, "{circles} circles");
+        let (circles, slowest) = map_page_frames(80_000, true);
+        eprintln!("map page, 80k nodes, zoomed in: {circles} circles, slowest frame {slowest:?}");
+        assert!(circles < 2000, "{circles} circles");
     }
 }

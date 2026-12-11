@@ -54,6 +54,12 @@ companion radios. It runs on Linux, Windows and macOS, and connects over **USB s
   (unique, clear best, best fit or guess); hovering lists the other nodes sharing its hash and how far they would
   take the route out of its way. Legs too long for LoRa links are flagged in red, and 1-byte routes, whose hashes
   are shared by many repeaters, are marked as guesses. Channel posts are matched exactly by decryption.
+- **Map:** a Map page (🗺 in the top bar) shows your contacts and the node directory together. Contacts
+  (from your radio) are solid dots at the location they advertised; nodes known only from the public map are
+  rings that fade the longer they haven't been heard. Filter by type, age and your own radio settings, search
+  by name, hover for details, click to open a chat or add a node to your contacts. Repeater neighbour lists
+  (in the chat view and the Manage window) have their own map, with a line to each neighbour coloured by
+  signal strength.
 - **Node directory (on by default; can be switched off in Settings › Node):** names relays, repeater neighbours and unknown senders that
   aren't in your contacts, using the public node list of the official MeshCore map (map.meshcore.io; no account
   or API key). The whole list (about 20 MB) is downloaded once a day with your system's `curl`, so nothing reveals

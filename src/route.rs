@@ -162,6 +162,7 @@ pub fn solve(hashes: &[Vec<u8>], cands: Vec<Vec<Candidate>>, sender: Option<(f64
             j = table[i][j].back;
         }
     }
+    refine(&cands, &mut pick, sender, me, hashes);
     let anything_located = sender.is_some() || me.is_some() || cands.iter().flatten().any(|c| located(c).is_some());
     let chosen_pos = |i: usize| pick[i].and_then(|j| located(&cands[i][j]));
     (0..n)
@@ -202,6 +203,153 @@ pub fn solve(hashes: &[Vec<u8>], cands: Vec<Vec<Candidate>>, sender: Option<(f64
             Hop { hash: hashes[i].clone(), chosen: pick[i].map(|j| cands[i][j].clone()), confidence, alternatives }
         })
         .collect()
+}
+
+/// Within this distance, two relays several hops apart on one route would have heard each other.
+const SHORTCUT_KM: f64 = 25.0;
+/// Cost (in km of route) of two relays many hops apart being right next to each other.
+const SHORTCUT_COST: f64 = 60.0;
+
+/// Places involved in a route, numbered, with the distances between them worked out once:
+/// every candidate of every hop, then the sender and us (where known).
+struct Geo {
+    /// index[i][j]: place number of candidate j of hop i, if it has a location.
+    index: Vec<Vec<Option<usize>>>,
+    sender: Option<usize>,
+    me: Option<usize>,
+    n: usize,
+    dist: Vec<f64>,
+}
+
+impl Geo {
+    fn new(cands: &[Vec<Candidate>], sender: Option<(f64, f64)>, me: Option<(f64, f64)>) -> Geo {
+        let mut pts: Vec<(f64, f64)> = Vec::new();
+        let mut add = |p: Option<(f64, f64)>| {
+            p.map(|p| {
+                pts.push(p);
+                pts.len() - 1
+            })
+        };
+        let index = cands.iter().map(|v| v.iter().map(|c| add(located(c))).collect()).collect();
+        let (sender, me) = (add(sender), add(me));
+        let n = pts.len();
+        let mut dist = vec![0.0; n * n];
+        for a in 0..n {
+            for b in a + 1..n {
+                let d = distance_km(pts[a].0, pts[a].1, pts[b].0, pts[b].1);
+                dist[a * n + b] = d;
+                dist[b * n + a] = d;
+            }
+        }
+        Geo { index, sender, me, n, dist }
+    }
+
+    fn d(&self, a: usize, b: usize) -> f64 {
+        self.dist[a * self.n + b]
+    }
+
+    /// As [`span`]: getting from `a` to `b` over `links` links.
+    fn span(&self, a: usize, b: usize, links: u32) -> f64 {
+        let n = links.max(1) as f64;
+        let d = self.d(a, b) / n;
+        n * (d + (d - LONG_LINK_KM).max(0.0) * 3.0)
+    }
+
+    /// Score of a whole route (lower is better): its length, as in the chain search, plus a
+    /// penalty for doubling back. A flood packet is passed on by each repeater once, the first
+    /// time it hears it, so the copy we receive took (about) the quickest way: if two relays
+    /// several hops apart were within radio range of each other, the hops in between would have
+    /// been skipped. Relays near the sender count too: they would have heard the sender directly.
+    fn score(&self, pick: &[Option<usize>], placed: &mut Vec<(isize, usize)>) -> f64 {
+        placed.clear();
+        if let Some(s) = self.sender {
+            placed.push((-1, s));
+        }
+        let (mut cost, mut anchor, mut gap) = (0.0, self.sender, 0u32);
+        for (i, p) in pick.iter().enumerate() {
+            match p.and_then(|j| self.index[i][j]) {
+                Some(here) => {
+                    cost += anchor.map(|a| self.span(a, here, gap + 1)).unwrap_or(0.0);
+                    (anchor, gap) = (Some(here), 0);
+                    placed.push((i as isize, here));
+                }
+                None => {
+                    cost += UNKNOWN_LINK_KM;
+                    gap += 1;
+                }
+            }
+        }
+        if let (Some(a), Some(m)) = (anchor, self.me) {
+            cost += self.span(a, m, gap + 1);
+        }
+        // Doubling back (we, the receiver, may have heard other copies too, so we don't count).
+        for (x, &(i, a)) in placed.iter().enumerate() {
+            for &(j, b) in &placed[x + 1..] {
+                if j - i < 2 {
+                    continue;
+                }
+                let d = self.d(a, b);
+                if d < SHORTCUT_KM {
+                    // Two hops apart happens (hills, buildings); many hops apart is implausible.
+                    let skipped = ((j - i - 1) as f64).min(4.0) / 4.0;
+                    cost += SHORTCUT_COST * (1.0 - d / SHORTCUT_KM) * skipped;
+                }
+            }
+        }
+        cost
+    }
+}
+
+/// Improve the chain search's answer against the whole-route score, which it can't see:
+/// a deterministic local search (simulated annealing) from it and from a few fresh starts.
+fn refine(cands: &[Vec<Candidate>], pick: &mut [Option<usize>], sender: Option<(f64, f64)>, me: Option<(f64, f64)>, hashes: &[Vec<u8>]) {
+    let free: Vec<usize> = (0..cands.len()).filter(|&i| cands[i].len() > 1).collect();
+    if free.is_empty() {
+        return;
+    }
+    let geo = Geo::new(cands, sender, me);
+    let mut placed = Vec::with_capacity(cands.len() + 1);
+    // Same route, same answer: seed the generator from the hashes.
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    for h in hashes.iter().flatten() {
+        seed = (seed ^ *h as u64).wrapping_mul(0x100_0000_01B3);
+    }
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut best = pick.to_vec();
+    let mut best_score = geo.score(&best, &mut placed);
+    let iters = (free.len() * 400).clamp(500, 20_000);
+    for start in 0..4 {
+        let mut cur: Vec<Option<usize>> = if start == 0 {
+            best.clone()
+        } else {
+            pick.iter().enumerate().map(|(i, p)| p.map(|_| rnd() as usize % cands[i].len())).collect()
+        };
+        let mut cur_score = geo.score(&cur, &mut placed);
+        for k in 0..iters {
+            // Temperature (km) falls from 60 to near 0.
+            let t = 60.0 * (1.0 - k as f64 / iters as f64).powi(2) + 0.01;
+            let i = free[rnd() as usize % free.len()];
+            let old = cur[i];
+            cur[i] = Some(rnd() as usize % cands[i].len());
+            let s = geo.score(&cur, &mut placed);
+            let accept = s <= cur_score || ((cur_score - s) / t).exp() > (rnd() % 1_000_000) as f64 / 1_000_000.0;
+            if accept {
+                cur_score = s;
+                if s < best_score - 1e-9 {
+                    best_score = s;
+                    best.copy_from_slice(&cur);
+                }
+            } else {
+                cur[i] = old;
+            }
+        }
+    }
+    pick.copy_from_slice(&best);
 }
 
 #[cfg(test)]
@@ -313,5 +461,23 @@ mod tests {
         a.pos = None;
         let hops = solve(&[vec![1]], vec![vec![a.clone(), a]], None, None);
         assert_eq!(hops[0].confidence, Confidence::Guess(2));
+    }
+
+    #[test]
+    fn a_route_does_not_double_back() {
+        // Sender's relay, two middle relays, then us. Each middle hop could be near the start
+        // (a short loop that comes back past it) or on the way north; going out and back past
+        // the start is what a flood can't do, so the northern chain wins although it is longer.
+        let hashes = vec![vec![1], vec![2], vec![3], vec![4], vec![5]];
+        let cands = vec![
+            vec![c("Start", 51.50, -0.10)],
+            vec![c("Loop A", 51.52, -0.05), c("North A", 51.75, -0.10)],
+            vec![c("Loop B", 51.49, -0.02), c("North B", 52.00, -0.10)],
+            vec![c("Loop C", 51.47, -0.08), c("North C", 52.25, -0.10)],
+            vec![c("End", 52.45, -0.10)],
+        ];
+        let hops = solve(&hashes, cands, None, Some((52.47, -0.10)));
+        let names: Vec<&str> = hops.iter().map(|h| h.chosen.as_ref().unwrap().name.as_str()).collect();
+        assert_eq!(names, ["Start", "North A", "North B", "North C", "End"]);
     }
 }

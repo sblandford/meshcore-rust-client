@@ -41,6 +41,15 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.5.0" date="2026-12-11">
+      <description>
+        <p>A Map page shows your contacts and the public node map together, with fading for nodes not heard
+        recently, filters, search and actions. Repeater neighbour lists get a map with lines coloured by signal.
+        Message routes are much more realistic: they no longer double back, early hops of long routes may be far
+        away, and channel senders are located by name on the public map. Messages show when they were sent rather
+        than when the app fetched them, and nodes with wrong clocks no longer show dates in the future.</p>
+      </description>
+    </release>
     <release version="0.4.2" date="2026-12-11">
       <description>
         <p>The node directory is now on by default, so relays and neighbours are named out of the box. Message

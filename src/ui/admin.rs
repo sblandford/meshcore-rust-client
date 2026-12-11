@@ -419,7 +419,7 @@ impl Gui {
                 ui.label(RichText::new(format!("{} of {total} neighbours, strongest first ({})", list.len(), util::fmt_time(at))).small().color(Color32::GRAY));
                 let prefixes: Vec<Vec<u8>> = list.iter().map(|n| n.prefix.clone()).collect();
                 egui::Grid::new("adm_neigh").num_columns(4).striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
-                    for n in list {
+                    for n in &list {
                         self.node_name_cell(ui, &n.prefix);
                         ui.label(format!("{:+.1} dB", n.snr));
                         ui.label(RichText::new(util::ago(util::now().saturating_sub(n.heard_secs_ago as u64))).color(Color32::GRAY));
@@ -432,6 +432,9 @@ impl Gui {
                 });
                 self.directory_hint(ui, &prefixes);
                 self.result_label(ui, &pk, "neighbor.remove");
+                egui::CollapsingHeader::new("Map").id_salt("adm_neigh_map").default_open(true).show(ui, |ui| {
+                    self.neighbours_map(ui, pk, &list);
+                });
             }
         }
     }

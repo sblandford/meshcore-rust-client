@@ -123,7 +123,7 @@ The Flatpak has these permissions:
 | Display (Wayland or X11) with GPU | The window and its OpenGL drawing. |
 | All devices (`--device=all`) | Opening the USB serial port. Flatpak has no narrower permission for serial ports. |
 | Talking to BlueZ on the system bus | Bluetooth. |
-| Network | For the node directory (on by default; switch it off in Settings › Node), which downloads the public node list from map.meshcore.io once a day; for the route map background (off unless you switch it on), which downloads map tiles from tile.openstreetmap.org; and for update checks (when you ask, or daily if you opt in), which ask api.github.com. |
+| Network | For the node directory (on by default; switch it off in Settings › Node), which downloads the public node list from map.meshcore.io once a day; for the map background (off unless you switch it on), which downloads map tiles from tile.openstreetmap.org; and for update checks (when you ask, or daily if you opt in), which ask api.github.com. |
 
 Apart from those, the app doesn't use the network, and it has no access to your files.
 Its message history is stored in

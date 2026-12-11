@@ -270,7 +270,12 @@ fn main() -> eframe::Result<()> {
         }
         let hashes = args.get(i + 1).and_then(|h| util::unhex(h)).unwrap_or_default();
         let size: u8 = args.get(i + 2).and_then(|s| s.parse().ok()).unwrap_or(1);
-        let hops = a.route_hops(&app::HeardPath { hashes, hash_size: size, snr: 0.0 }, None);
+        // Optional third argument: the sender's position, "lat,lon".
+        let sender = args.get(i + 3).and_then(|s| {
+            let v: Vec<f64> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            (v.len() == 2).then(|| (v[0], v[1]))
+        });
+        let hops = a.route_hops(&app::HeardPath { hashes, hash_size: size, snr: 0.0 }, sender);
         let mut prev: Option<(f64, f64)> = None;
         for h in &hops {
             let c = h.chosen.as_ref();

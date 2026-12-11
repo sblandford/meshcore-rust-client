@@ -207,6 +207,17 @@ pub struct Contact {
 }
 
 impl Contact {
+    /// When the node was last heard. An advert carries the node's own clock, which can be
+    /// badly wrong; a time in the future falls back to when our radio stored the advert.
+    pub fn heard(&self) -> u64 {
+        let advert = self.last_advert as u64;
+        if advert > crate::util::now() + 600 {
+            self.lastmod as u64
+        } else {
+            advert
+        }
+    }
+
     pub fn is_favourite(&self) -> bool {
         self.flags & 1 != 0
     }
