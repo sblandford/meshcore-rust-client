@@ -6,11 +6,13 @@
 mod app;
 mod directory;
 mod fonts;
+mod json;
 mod link;
 mod proto;
 mod route;
 mod store;
 mod tiles;
+mod update;
 mod ui;
 mod util;
 
@@ -271,6 +273,17 @@ fn main() -> eframe::Result<()> {
         }
         if let (Some(a), Some(me)) = (prev, a.me.as_ref()) {
             println!("{:<6} {:<28} last leg {:.0} km", "", "you", directory::distance_km(a.0, a.1, me.lat, me.lon));
+        }
+        return Ok(());
+    }
+    // `--check-update`: ask GitHub for the latest release and say how this copy would update.
+    if args.iter().any(|a| a == "--check-update") {
+        let inst = update::detect();
+        println!("This copy: {} (version {})", inst.describe(), env!("CARGO_PKG_VERSION"));
+        match update::latest() {
+            Ok(r) if r.version > update::current_version() => println!("Update available: {} -> {}", r.tag, update::asset_name(&inst, &r).unwrap_or_else(|| "release page only".into())),
+            Ok(r) => println!("Up to date (latest is {})", r.tag),
+            Err(e) => println!("error: {e}"),
         }
         return Ok(());
     }

@@ -375,8 +375,33 @@ pub struct App {
     outbox: Vec<(ChatKey, u64)>,
     /// Latest contact `lastmod` received, so reconnects fetch only changed contacts.
     contacts_since: u32,
+    /// Software updates (GitHub releases).
+    pub update: UpdateState,
     /// Recently overheard packets (time, SNR, raw bytes), to find the routes of incoming messages.
     recent_rx: VecDeque<(u64, f32, Vec<u8>)>,
+}
+
+/// Update check / install state, shared with background threads.
+#[derive(Default)]
+pub struct UpdateState {
+    pub checking: bool,
+    /// Latest release found by the last check.
+    pub latest: Option<crate::update::Release>,
+    pub error: Option<String>,
+    /// Progress text while downloading/installing.
+    pub progress: Option<String>,
+    /// Install finished: what to do next.
+    pub finished: Option<crate::update::Finish>,
+    pub install: Option<crate::update::Install>,
+    job_check: Option<Arc<std::sync::Mutex<Option<Result<crate::update::Release, String>>>>>,
+    job_install: Option<Arc<std::sync::Mutex<(Option<String>, Option<Result<crate::update::Finish, String>>)>>>,
+}
+
+impl UpdateState {
+    /// A newer version than this one is available.
+    pub fn available(&self) -> Option<&crate::update::Release> {
+        self.latest.as_ref().filter(|r| r.version > crate::update::current_version())
+    }
 }
 
 /// Delays between reconnection attempts.
@@ -397,7 +422,89 @@ impl App {
             app.directory = crate::directory::Directory::load();
             app.refresh_directory_if_stale();
         }
+        crate::update::clean_up_after_update();
+        app.update.install = Some(crate::update::detect());
+        let daily = app.settings.get("update_auto") == Some("1");
+        let last = app.settings.get("update_last_check").and_then(|t| t.parse::<u64>().ok()).unwrap_or(0);
+        if daily && now().saturating_sub(last) > 24 * 3600 {
+            app.check_for_updates();
+        }
         app
+    }
+
+    // ------------------------------------------------------------ software updates
+
+    pub fn check_for_updates(&mut self) {
+        if self.update.checking {
+            return;
+        }
+        self.update.checking = true;
+        self.update.error = None;
+        self.settings.set("update_last_check", &now().to_string());
+        let slot = Arc::new(std::sync::Mutex::new(None));
+        let (s2, wake) = (slot.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            *s2.lock().unwrap() = Some(crate::update::latest());
+            wake();
+        });
+        self.update.job_check = Some(slot);
+    }
+
+    pub fn install_update(&mut self) {
+        let (Some(rel), Some(inst)) = (self.update.available().cloned(), self.update.install.clone()) else { return };
+        if self.update.job_install.is_some() {
+            return;
+        }
+        self.update.error = None;
+        self.update.progress = Some("Starting…".into());
+        let slot = Arc::new(std::sync::Mutex::new((None, None)));
+        let (s2, wake) = (slot.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            let s3 = s2.clone();
+            let w2 = wake.clone();
+            let progress = move |p: &str| {
+                s3.lock().unwrap().0 = Some(p.to_string());
+                w2();
+            };
+            let r = crate::update::install(&inst, &rel, &progress);
+            s2.lock().unwrap().1 = Some(r);
+            wake();
+        });
+        self.update.job_install = Some(slot);
+    }
+
+    fn poll_update(&mut self) {
+        let checked = self.update.job_check.as_ref().and_then(|slot| slot.lock().unwrap().take());
+        if let Some(r) = checked {
+            {
+                self.update.job_check = None;
+                self.update.checking = false;
+                match r {
+                    Ok(rel) => {
+                        if rel.version > crate::update::current_version() {
+                            self.note(format!("Update available: {}", rel.tag));
+                        }
+                        self.update.latest = Some(rel);
+                    }
+                    Err(e) => self.update.error = Some(format!("Couldn't check for updates: {e}")),
+                }
+            }
+        }
+        if let Some(slot) = &self.update.job_install {
+            let mut g = slot.lock().unwrap();
+            if let Some(p) = g.0.take() {
+                self.update.progress = Some(p);
+            }
+            if let Some(r) = g.1.take() {
+                drop(g);
+                self.update.job_install = None;
+                self.update.progress = None;
+                match r {
+                    Ok(f) => self.update.finished = Some(f),
+                    Err(e) => self.update.error = Some(format!("Update failed: {e}")),
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------ online node directory
@@ -584,6 +691,7 @@ impl App {
             outbox: Vec::new(),
             contacts_since: 0,
             recent_rx: VecDeque::new(),
+            update: UpdateState::default(),
         }
     }
 
@@ -779,6 +887,7 @@ impl App {
         self.check_acks();
         self.pump_cli();
         self.poll_directory();
+        self.poll_update();
         if self.connected() && self.last_poll.elapsed() > Duration::from_secs(60) {
             self.last_poll = Instant::now();
             self.push(proto::simple(proto::CMD_GET_BATT_AND_STORAGE), Expect::Batt);

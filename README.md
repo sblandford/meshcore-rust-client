@@ -41,6 +41,10 @@ companion radios. It runs on Linux, Windows and macOS, and connects over **USB s
 - **Device:** model and firmware, battery, storage, core/radio/packet statistics, clock check and sync, the
   radio's own telemetry, sensor settings (such as GPS), local command console (firmware v1.18+), BLE PIN,
   private key export and import, reboot and factory reset.
+- **Updates** (About): check GitHub for a newer release, by hand or automatically once a day (opt-in). The
+  Windows installer and portable zip, macOS app and Linux portable copies can download, verify (against the
+  release's SHA256SUMS.txt) and install the update, then restart; Flatpak copies notify and show the install
+  command.
 - **Message routes:** for received messages, the route(s) they took are captured from the packets your radio
   overhears (while the app is connected) and shown in Message details: each relay named from your contacts or the
   node directory, hashes shared by several repeaters resolved by choosing the most geographically plausible chain
@@ -118,6 +122,7 @@ meshcore-rust-client --probe /dev/ttyACM0        # read-only connection test (de
 meshcore-rust-client --probe <BLE id> [PIN]      # BLE id as shown by --scan
 meshcore-rust-client --route 8faf7e3204 1             # resolve a route's relay hashes (bytes per hop)
 meshcore-rust-client --lookup 9b1aa984 5a         # name nodes from the node directory (downloads it if needed)
+meshcore-rust-client --check-update               # ask GitHub for the latest release
 meshcore-rust-client --check-fonts "text"        # which system fonts are needed to draw some text
 ```
 

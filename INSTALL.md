@@ -38,7 +38,8 @@ The steps below explain how to get past the warnings.
    then click **Install**. Windows asks for administrator permission.
 4. Start **Rust Desktop Client for MeshCore** from the Start menu.
 
-To upgrade, run the newer `.msi`. It replaces the old version, and your message history is kept.
+To upgrade, use **About › Check for updates** (it downloads the new installer and runs it), or run the newer
+`.msi` yourself. It replaces the old version, and your message history is kept.
 
 ### Uninstall
 Go to **Settings › Apps › Installed apps › Rust Desktop Client for MeshCore › Uninstall**. Message history stays in
@@ -73,7 +74,8 @@ Extract the `.zip` anywhere and run `meshcore-rust-client.exe`. Nothing is insta
    ```
 4. When asked whether the app may use Bluetooth, click **Allow**.
 
-To upgrade, drag the newer version into Applications and choose **Replace**.
+To upgrade, use **About › Check for updates** › **Download and install**, or drag the newer version into
+Applications and choose **Replace**.
 
 ### Uninstall
 Drag **Rust Desktop Client for MeshCore** from Applications to the Bin. Message history stays in
@@ -105,7 +107,8 @@ Start **Rust Desktop Client for MeshCore** from your applications menu, or run:
 flatpak run io.github.sblandford.MeshCoreClient
 ```
 
-To upgrade, install the newer `.flatpak` file the same way.
+To upgrade, install the newer `.flatpak` file the same way. (**About › Check for updates** tells you when there
+is one, and shows the command.)
 
 To uninstall:
 ```sh

@@ -41,6 +41,13 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.4.1" date="2026-12-11">
+      <description>
+        <p>Check for updates in About, with automatic download, verification and installation for the Windows
+        installer and portable zip, the macOS app and the Linux portable copy. Message details fit small screens,
+        can open in their own resizable window, and the route map grows with the window.</p>
+      </description>
+    </release>
     <release version="0.4.0" date="2026-12-10">
       <description>
         <p>Remote administration of repeaters, room servers and sensors (settings, actions, access list, regions,

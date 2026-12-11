@@ -115,6 +115,8 @@ pub struct Gui {
     info: Option<(ChatKey, u64)>,
     /// Which of a message's routes the details window shows.
     route_sel: usize,
+    /// Message details shown in their own OS window.
+    info_popped: bool,
     /// Route map view the user has zoomed/panned: (message id, route, zoom, centre in zoom-0
     /// world pixels, scroll accumulated towards the next zoom step).
     map_view: Option<(u64, usize, u8, (f64, f64), f32)>,
@@ -172,6 +174,7 @@ impl Gui {
             title: String::new(),
             info: None,
             route_sel: 0,
+            info_popped: false,
             map_view: None,
             route: None,
             manage: None,
@@ -300,7 +303,14 @@ impl Gui {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("About").clicked() {
+                let update = self.app.update.available().map(|r| r.tag.clone());
+                let about = if update.is_some() { "About ●" } else { "About" };
+                let r = ui.button(about);
+                let r = match &update {
+                    Some(t) => r.on_hover_text(format!("Version {t} is available")),
+                    None => r,
+                };
+                if r.clicked() {
                     self.show_about = !self.show_about;
                 }
                 if ui.button("📜 Log").clicked() {
@@ -1774,8 +1784,101 @@ impl Gui {
             ui.add_space(6.0);
             ui.label("This app includes open-source libraries and fonts under their own licences. See THIRD-PARTY-NOTICES.txt, which is supplied with the app and in the source repository.");
             ui.hyperlink_to("Third-party notices", format!("{}/blob/main/THIRD-PARTY-NOTICES.txt", crate::SOURCE_URL));
+            ui.separator();
+            self.updates_section(ui);
         });
         self.show_about = open;
+    }
+
+    fn updates_section(&mut self, ui: &mut egui::Ui) {
+        use crate::update::{Finish, Install};
+        ui.strong("Updates");
+        ui.horizontal(|ui| {
+            if self.app.update.checking {
+                ui.spinner();
+                ui.label("Checking…");
+            } else if ui.button("Check for updates").clicked() {
+                self.app.check_for_updates();
+            }
+            let mut auto = self.app.settings.get("update_auto") == Some("1");
+            if ui.checkbox(&mut auto, "Check automatically once a day").on_hover_text("Asks api.github.com for the latest release when the app starts, at most once a day.").changed() {
+                self.app.settings.set("update_auto", if auto { "1" } else { "0" });
+            }
+        });
+        if let Some(e) = &self.app.update.error {
+            ui.colored_label(Color32::from_rgb(240, 200, 90), e);
+        }
+        if let Some(f) = &self.app.update.finished {
+            match f {
+                Finish::Restart(p) => {
+                    let p = p.clone();
+                    ui.colored_label(Color32::from_rgb(90, 200, 120), "The update is installed.");
+                    if ui.button("Restart now").clicked() {
+                        match crate::update::restart(&p) {
+                            Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                            Err(e) => self.app.update.error = Some(e),
+                        }
+                    }
+                }
+                Finish::Quit => {
+                    ui.label("The Windows installer has started; this app will close so it can update.");
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            return;
+        }
+        if let Some(p) = &self.app.update.progress {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(p);
+            });
+            return;
+        }
+        let latest = self.app.update.latest.clone();
+        match (self.app.update.available().cloned(), latest) {
+            (Some(rel), _) => {
+                ui.colored_label(Color32::from_rgb(90, 200, 120), format!("Version {} is available (you have {}).", rel.tag, env!("CARGO_PKG_VERSION")));
+                if !rel.notes.trim().is_empty() {
+                    egui::CollapsingHeader::new("What's new").show(ui, |ui| {
+                        ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                            ui.label(RichText::new(rel.notes.trim()).small());
+                        });
+                    });
+                }
+                let inst = self.app.update.install.clone().unwrap_or(Install::NotifyOnly(String::new()));
+                ui.horizontal_wrapped(|ui| {
+                    if inst.can_install() {
+                        let label = if inst == Install::WindowsMsi { "Download and run the installer" } else { "Download and install" };
+                        if ui.button(label).on_hover_text("Downloads the update, checks it against the release's checksums, then installs it.").clicked() {
+                            self.app.install_update();
+                        }
+                    }
+                    ui.hyperlink_to("Open release page", &rel.page);
+                });
+                match &inst {
+                    Install::Flatpak => {
+                        let cmd = format!("flatpak install --user meshcore-rust-client-{}-linux-x86_64.flatpak", rel.tag);
+                        ui.label(RichText::new("Flatpak copies update outside the app: download the .flatpak file from the release page, then run:").small().color(Color32::GRAY));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&cmd).monospace().small());
+                            if ui.small_button("Copy").clicked() {
+                                ui.ctx().copy_text(cmd.clone());
+                            }
+                        });
+                    }
+                    Install::NotifyOnly(why) => {
+                        ui.label(RichText::new(format!("This copy can't update itself ({why}); use the release page.")).small().color(Color32::GRAY));
+                    }
+                    other => {
+                        ui.label(RichText::new(format!("This copy: {}.", other.describe())).small().color(Color32::GRAY));
+                    }
+                }
+            }
+            (None, Some(rel)) => {
+                ui.label(format!("You have the latest version ({}).", rel.tag));
+            }
+            (None, None) => {}
+        }
     }
 
     /// Routes an incoming message took: named hops, sender's (estimated) location and a map.
@@ -1881,7 +1984,11 @@ impl Gui {
             return;
         }
         let tiles_on = self.app.settings.get("map_tiles") == Some("1");
-        let size = egui::vec2(ui.available_width().min(460.0), 260.0);
+        // Grow with the window: full width, about 5:3, but leave room for the hop list above.
+        let w = ui.available_width().max(220.0);
+        let win_h = ui.ctx().content_rect().height();
+        let h = (w * 0.6).clamp(220.0, (win_h * 0.75).max(220.0));
+        let size = egui::vec2(w, h);
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 6.0, ui.visuals().extreme_bg_color);
@@ -1917,6 +2024,10 @@ impl Gui {
         if resp.hovered() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll != 0.0 {
+                // The map uses the wheel for zooming: don't also scroll the window around it.
+                ui.input_mut(|i| {
+                    i.smooth_scroll_delta = egui::Vec2::ZERO;
+                });
                 acc += scroll;
                 changed = true;
                 let step = if acc >= 40.0 { 1 } else if acc <= -40.0 { -1 } else { 0 };
@@ -2012,79 +2123,127 @@ impl Gui {
             self.info = None;
             return;
         };
-        let conv = self.app.chat_title(&key);
-        let mut open = true;
-        egui::Window::new("Message details").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
-            let mut rows: Vec<(&str, String)> = vec![
-                ("Conversation", conv),
-                ("Direction", if m.out { "Sent".into() } else { "Received".into() }),
-            ];
-            if !m.author.is_empty() {
-                rows.push(("Author", m.author.clone()));
-            }
-            rows.push(("Sender timestamp", util::fmt_full(m.ts as u64)));
-            rows.push((if m.out { "Sent at" } else { "Received at" }, util::fmt_full(m.recv)));
-            if !m.out {
-                rows.push(("Route", if m.path_len == 0xFF { "direct".into() } else { format!("{} hop(s), flood", m.path_len & 63) }));
-                if let Some(snr) = m.snr {
-                    rows.push(("SNR", format!("{snr:+.2} dB")));
-                }
-            } else {
-                let channel = matches!(key, ChatKey::Channel(_));
-                rows.push((
-                    "Status",
-                    match m.status {
-                        Status::Pending => "sending".into(),
-                        Status::Sent if channel => "sent (channel posts have no delivery receipts; see repeats below)".into(),
-                        Status::Sent if m.txt_type == proto::TXT_CLI_DATA => "sent (commands are not acknowledged)".into(),
-                        Status::Sent => "sent, awaiting acknowledgement".into(),
-                        Status::Delivered(rtt) if rtt > 0 => format!("delivered (round trip {:.2} s)", rtt as f32 / 1000.0),
-                        Status::Delivered(_) => "delivered".into(),
-                        Status::Failed => "failed".into(),
-                        Status::Received => String::new(),
-                    },
-                ));
-                if m.attempt > 0 {
-                    rows.push(("Attempts", (m.attempt + 1).to_string()));
-                }
-            }
-            rows.push((
-                "Type",
-                match m.txt_type {
-                    proto::TXT_CLI_DATA => "CLI command/reply".into(),
-                    proto::TXT_SIGNED_PLAIN => "signed (room server)".into(),
-                    _ => "text".into(),
+        if self.info_popped {
+            // In its own OS window: can be moved anywhere, even outside the app.
+            let mut close = false;
+            let mut dock = false;
+            ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("message-details"),
+                egui::ViewportBuilder::default().with_title("Message details").with_app_id("io.github.sblandford.MeshCoreClient").with_inner_size([540.0, 680.0]),
+                |ui, _class| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        if ui.small_button("Back into the main window").clicked() {
+                            dock = true;
+                        }
+                        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.info_contents(ui, key, &m));
+                    });
+                    if ui.ctx().input(|i| i.viewport().close_requested()) {
+                        close = true;
+                    }
                 },
-            ));
-            rows.push(("Length", format!("{} bytes", m.text.len())));
-            if m.out {
-                rows.push((
-                    "Heard repeated by",
-                    if m.repeats.is_empty() {
-                        "no relays heard yet".into()
-                    } else {
-                        m.repeats.iter().map(|(h, snr)| format!("{} at {snr:+.1} dB", self.app.relay_name(h))).collect::<Vec<_>>().join("\n")
-                    },
-                ));
+            );
+            if close {
+                self.info = None;
+                self.info_popped = false;
             }
-            egui::Grid::new("msginfo").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
-                for (k, v) in rows {
-                    ui.label(RichText::new(k).color(Color32::GRAY));
-                    ui.label(v);
-                    ui.end_row();
+            if dock {
+                self.info_popped = false;
+            }
+            return;
+        }
+        let mut open = true;
+        let max_h = (ctx.content_rect().height() - 60.0).max(200.0);
+        let mut pop = false;
+        egui::Window::new("Message details")
+            .open(&mut open)
+            .collapsible(true)
+            .resizable(true)
+            .constrain(true)
+            .default_height(max_h.min(640.0))
+            .max_height(max_h)
+            .show(ctx, |ui| {
+                if ui.small_button("⧉ Open in its own window").on_hover_text("Show the details in a separate window you can move anywhere and resize").clicked() {
+                    pop = true;
                 }
+                ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| self.info_contents(ui, key, &m));
             });
-            ui.separator();
-            ui.add(egui::Label::new(&m.text).wrap());
-            if ui.button("Copy text").clicked() {
-                ui.ctx().copy_text(m.text.clone());
-            }
-            if !m.out {
-                self.route_section(ui, key, &m);
-            }
-        });
+        if pop {
+            self.info_popped = true;
+        }
         if !open {
             self.info = None;
+        }
+    }
+
+    fn info_contents(&mut self, ui: &mut egui::Ui, key: ChatKey, m: &Message) {
+        let m = m.clone();
+        let conv = self.app.chat_title(&key);
+        let mut rows: Vec<(&str, String)> = vec![
+            ("Conversation", conv),
+            ("Direction", if m.out { "Sent".into() } else { "Received".into() }),
+        ];
+        if !m.author.is_empty() {
+            rows.push(("Author", m.author.clone()));
+        }
+        rows.push(("Sender timestamp", util::fmt_full(m.ts as u64)));
+        rows.push((if m.out { "Sent at" } else { "Received at" }, util::fmt_full(m.recv)));
+        if !m.out {
+            rows.push(("Route", if m.path_len == 0xFF { "direct".into() } else { format!("{} hop(s), flood", m.path_len & 63) }));
+            if let Some(snr) = m.snr {
+                rows.push(("SNR", format!("{snr:+.2} dB")));
+            }
+        } else {
+            let channel = matches!(key, ChatKey::Channel(_));
+            rows.push((
+                "Status",
+                match m.status {
+                    Status::Pending => "sending".into(),
+                    Status::Sent if channel => "sent (channel posts have no delivery receipts; see repeats below)".into(),
+                    Status::Sent if m.txt_type == proto::TXT_CLI_DATA => "sent (commands are not acknowledged)".into(),
+                    Status::Sent => "sent, awaiting acknowledgement".into(),
+                    Status::Delivered(rtt) if rtt > 0 => format!("delivered (round trip {:.2} s)", rtt as f32 / 1000.0),
+                    Status::Delivered(_) => "delivered".into(),
+                    Status::Failed => "failed".into(),
+                    Status::Received => String::new(),
+                },
+            ));
+            if m.attempt > 0 {
+                rows.push(("Attempts", (m.attempt + 1).to_string()));
+            }
+        }
+        rows.push((
+            "Type",
+            match m.txt_type {
+                proto::TXT_CLI_DATA => "CLI command/reply".into(),
+                proto::TXT_SIGNED_PLAIN => "signed (room server)".into(),
+                _ => "text".into(),
+            },
+        ));
+        rows.push(("Length", format!("{} bytes", m.text.len())));
+        if m.out {
+            rows.push((
+                "Heard repeated by",
+                if m.repeats.is_empty() {
+                    "no relays heard yet".into()
+                } else {
+                    m.repeats.iter().map(|(h, snr)| format!("{} at {snr:+.1} dB", self.app.relay_name(h))).collect::<Vec<_>>().join("\n")
+                },
+            ));
+        }
+        egui::Grid::new("msginfo").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+            for (k, v) in rows {
+                ui.label(RichText::new(k).color(Color32::GRAY));
+                ui.label(v);
+                ui.end_row();
+            }
+        });
+        ui.separator();
+        ui.add(egui::Label::new(&m.text).wrap());
+        if ui.button("Copy text").clicked() {
+            ui.ctx().copy_text(m.text.clone());
+        }
+        if !m.out {
+            self.route_section(ui, key, &m);
         }
     }
 
