@@ -138,6 +138,9 @@ pub struct Gui {
 
 const BWS: [f32; 10] = [7.8, 10.4, 15.6, 20.8, 31.25, 41.7, 62.5, 125.0, 250.0, 500.0];
 const MAX_TEXT: usize = 150;
+/// Every non-ASCII character the app's own text uses (kept complete by a test), so a system
+/// font can be loaded for any the bundled fonts lack.
+const UI_GLYPHS: &str = "©°·–—•…›→↻−≈≥●★☆⚙⚠✓✔✕✖➕⟳⧉🌐🌡🏠👤📜📡📣📥🔋🔌🔍🔒🗺";
 
 impl Gui {
     pub fn new(cc: &eframe::CreationContext) -> Gui {
@@ -207,6 +210,10 @@ impl Gui {
 
     /// Load system fonts for any characters in names or messages the bundled fonts can't draw.
     fn check_fonts(&mut self, ctx: &egui::Context) {
+        if self.font_check == (usize::MAX, 0, 0, 0, 0) {
+            // First time: the app's own symbols, in case the bundled fonts lack some.
+            self.fonts.ensure(ctx, [UI_GLYPHS]);
+        }
         let a = &self.app;
         let msgs: usize = a.chats.values().map(|c| c.msgs.len()).sum();
         let compose: usize = self.compose.values().map(|t| t.len()).sum();
@@ -284,7 +291,7 @@ impl Gui {
                             self.app.reconnect_now();
                         }
                         let when = wait.map(|w| format!("in {w} s")).unwrap_or_else(|| "now".into());
-                        ui.label(RichText::new(format!("Connection lost – reconnecting {when} (attempt {n})")).color(Color32::from_rgb(240, 200, 90)));
+                        ui.label(RichText::new(format!("Connection lost – reconnecting {when} (attempt {n})")).color(accent(ui, Color32::from_rgb(240, 200, 90))));
                     }
                     None => {
                         if ui.button("🔌 Connect…").clicked() {
@@ -309,7 +316,7 @@ impl Gui {
                         self.app.disconnect();
                     }
                     let name = self.app.me.as_ref().map(|m| m.name.clone()).unwrap_or_default();
-                    ui.label(RichText::new(name).color(Color32::from_rgb(90, 200, 120)).strong());
+                    ui.label(RichText::new(name).color(accent(ui, Color32::from_rgb(90, 200, 120))).strong());
                     if let Some(t) = &self.app.target {
                         ui.label(RichText::new(t.label()).small().color(Color32::GRAY));
                     }
@@ -445,7 +452,7 @@ impl Gui {
             let rows: Vec<(ChatKey, &'static str, String, String)> = list
                 .iter()
                 .map(|c| {
-                    let sub = if self.app.is_key_blocked(&c.pubkey) { "blocked".to_string() } else { util::ago(c.heard()) };
+                    let sub = if self.app.is_key_blocked(&c.pubkey) { "blocked".to_string() } else { heard_text(c.heard()) };
                     (ChatKey::Contact(c.pubkey), icon(c.kind), format!("{}{}", if c.is_favourite() { "★ " } else { "" }, c.name), sub)
                 })
                 .collect();
@@ -612,7 +619,7 @@ impl Gui {
                 ui.spinner();
                 ui.label(RichText::new("Downloading the node directory…").small().color(Color32::GRAY));
             } else if let Some(e) = self.app.dir_status.clone() {
-                ui.label(RichText::new(e).small().color(Color32::from_rgb(240, 200, 90)));
+                ui.label(RichText::new(e).small().color(accent(ui, Color32::from_rgb(240, 200, 90))));
                 if ui.small_button("Retry").clicked() {
                     self.app.update_directory();
                 }
@@ -643,11 +650,11 @@ impl Gui {
                     (Some(d), st) => {
                         ui.label(format!("{} nodes, updated {}", d.nodes.len(), util::fmt_time(d.fetched)));
                         if let Some(e) = st {
-                            ui.colored_label(Color32::from_rgb(240, 200, 90), e);
+                            ui.colored_label(accent(ui, Color32::from_rgb(240, 200, 90)), e);
                         }
                     }
                     (None, Some(e)) => {
-                        ui.colored_label(Color32::from_rgb(240, 200, 90), e);
+                        ui.colored_label(accent(ui, Color32::from_rgb(240, 200, 90)), e);
                     }
                     (None, None) => {
                         ui.label("Not downloaded yet");
@@ -707,7 +714,7 @@ impl Gui {
                             "{} · {} · heard {} · {}",
                             proto::type_name(c.kind),
                             c.route_text(),
-                            util::ago(c.heard()),
+                            heard_text(c.heard()),
                             hex(&pk[..6])
                         ))
                         .small()
@@ -904,7 +911,7 @@ impl Gui {
                 ));
                 ui.close();
             }
-            if ui.add_enabled(on, egui::Button::new(RichText::new("Remove contact").color(Color32::LIGHT_RED))).clicked() {
+            if ui.add_enabled(on, egui::Button::new(RichText::new("Remove contact").color(accent(ui, Color32::LIGHT_RED)))).clicked() {
                 let name = c.name.clone();
                 self.confirm = Some((format!("Remove contact '{name}' from the radio?"), Box::new(move |a: &mut App| a.remove_contact(pk))));
                 ui.close();
@@ -920,7 +927,7 @@ impl Gui {
                     self.chan = Some(ChanForm { kind: 2, name: ch.name.clone(), secret: hex(&ch.secret), edit: Some(ch.idx) });
                     ui.close();
                 }
-                if ui.add_enabled(on, egui::Button::new(RichText::new("Remove channel").color(Color32::LIGHT_RED))).clicked() {
+                if ui.add_enabled(on, egui::Button::new(RichText::new("Remove channel").color(accent(ui, Color32::LIGHT_RED)))).clicked() {
                     let idx = ch.idx;
                     self.confirm = Some((format!("Remove channel '{}' from slot {idx}?", ch.name), Box::new(move |a: &mut App| a.set_channel(idx, "", [0; 16]))));
                     ui.close();
@@ -949,7 +956,7 @@ impl Gui {
                             .on_hover_text("The radio link is down; the login is kept and usable again once it reconnects.");
                     }
                     Some(admin) => {
-                        ui.label(RichText::new(if admin { "✔ Logged in (admin)" } else { "✔ Logged in" }).color(Color32::from_rgb(90, 200, 120)));
+                        ui.label(RichText::new(if admin { "✔ Logged in (admin)" } else { "✔ Logged in" }).color(accent(ui, Color32::from_rgb(90, 200, 120))));
                         if ui.add_enabled(on, egui::Button::new("⚙ Manage…")).on_hover_text("Settings, actions, access list and more for this node").clicked() {
                             self.open_manage(pk);
                         }
@@ -1013,9 +1020,11 @@ impl Gui {
             }
             if let Some(b) = busy {
                 ui.spinner();
-                ui.label(b);
-                if ui.small_button("✕").clicked() {
-                    self.app.remote(pk).busy = None;
+                let (n, of) = self.app.remotes.get(&pk).map(|r| r.attempt).unwrap_or((0, 0));
+                let r = ui.label(if n > 1 { format!("{b} (try {n} of {of})") } else { b.to_string() });
+                r.on_hover_text("The node is asked again if no reply comes within the time the radio expects for its route; the last try floods. See the Log for details.");
+                if ui.small_button("✕").on_hover_text("Stop waiting, and cancel any other requests to this node").clicked() {
+                    self.app.cancel_remote(pk);
                 }
             }
         });
@@ -1029,6 +1038,12 @@ impl Gui {
         if let Some(p) = &r.ping {
             ui.label(RichText::new(format!("Ping: {p}")).monospace().small());
         }
+        if let Some(pm) = r.path_map.clone() {
+            egui::CollapsingHeader::new(format!("{} map", pm.title)).id_salt("path_map").default_open(true).show(ui, |ui| {
+                self.path_map_view(ui, pk, &pm);
+            });
+        }
+        let Some(r) = self.app.remotes.get(&pk) else { return };
         if let Some(o) = &r.owner {
             ui.label(RichText::new(format!("Owner info: {}", o.replace('\n', " · "))).small());
         }
@@ -1315,6 +1330,16 @@ impl Gui {
         if ui.checkbox(&mut flash, "Flash the taskbar when a message arrives while the window is in the background").changed() {
             self.app.settings.set("flash", if flash { "1" } else { "0" });
         }
+        ui.horizontal(|ui| {
+            let mut n = self.app.remote_attempts();
+            ui.label("Try requests to repeaters and room servers");
+            if ui.add(egui::DragValue::new(&mut n).range(1..=10)).changed() {
+                self.app.settings.set("remote_attempts", &n.to_string());
+            }
+            ui.label("times");
+        })
+        .response
+        .on_hover_text("Logins, status, telemetry, neighbours, traces and other requests. Each try waits for the time the radio expects for the route (longer for more hops or flood), and the last one floods. Nodes don't answer a wrong password, so a login also needs all its tries to fail.");
         ui.add_space(4.0);
         self.directory_settings(ui);
         ui.add_space(8.0);
@@ -1363,7 +1388,7 @@ impl Gui {
         ui.label(
             RichText::new("You are responsible for using a frequency, transmit power and duty cycle that are legal where you are (for example, in the UK and EU the 869.4–869.65 MHz band allows up to 500 mW at 10% duty cycle).")
                 .small()
-                .color(Color32::from_rgb(240, 200, 90)),
+                .color(accent(ui, Color32::from_rgb(240, 200, 90))),
         );
         egui::Grid::new("radio").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
             ui.label("Frequency (MHz)");
@@ -1644,7 +1669,7 @@ impl Gui {
         // identity
         ui.separator();
         egui::CollapsingHeader::new("Identity (private key)").show(ui, |ui| {
-            ui.label(RichText::new("The private key is your node's identity. Anyone who has it can impersonate you and read your direct messages. Keep it secret.").small().color(Color32::from_rgb(240, 200, 90)));
+            ui.label(RichText::new("The private key is your node's identity. Anyone who has it can impersonate you and read your direct messages. Keep it secret.").small().color(accent(ui, Color32::from_rgb(240, 200, 90))));
             if ui.button("Export private key…").clicked() {
                 self.confirm = Some(("Show this radio's private key on screen?".into(), Box::new(|a: &mut App| a.export_private_key())));
             }
@@ -1679,10 +1704,10 @@ impl Gui {
         });
         ui.separator();
         ui.horizontal(|ui| {
-            if ui.button(RichText::new("Reboot radio").color(Color32::LIGHT_RED)).clicked() {
+            if ui.button(RichText::new("Reboot radio").color(accent(ui, Color32::LIGHT_RED))).clicked() {
                 self.confirm = Some(("Reboot the radio now?".into(), Box::new(|a: &mut App| a.reboot())));
             }
-            if ui.button(RichText::new("Factory reset…").color(Color32::LIGHT_RED)).clicked() {
+            if ui.button(RichText::new("Factory reset…").color(accent(ui, Color32::LIGHT_RED))).clicked() {
                 self.confirm = Some((
                     "Factory reset erases ALL settings, contacts, channels and the radio's identity, then restarts it. This cannot be undone. Continue?".into(),
                     Box::new(|a: &mut App| a.factory_reset()),
@@ -1826,13 +1851,13 @@ impl Gui {
             }
         });
         if let Some(e) = &self.app.update.error {
-            ui.colored_label(Color32::from_rgb(240, 200, 90), e);
+            ui.colored_label(accent(ui, Color32::from_rgb(240, 200, 90)), e);
         }
         if let Some(f) = &self.app.update.finished {
             match f {
                 Finish::Restart(p) => {
                     let p = p.clone();
-                    ui.colored_label(Color32::from_rgb(90, 200, 120), "The update is installed.");
+                    ui.colored_label(accent(ui, Color32::from_rgb(90, 200, 120)), "The update is installed.");
                     if ui.button("Restart now").clicked() {
                         match crate::update::restart(&p) {
                             Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
@@ -1857,7 +1882,7 @@ impl Gui {
         let latest = self.app.update.latest.clone();
         match (self.app.update.available().cloned(), latest) {
             (Some(rel), _) => {
-                ui.colored_label(Color32::from_rgb(90, 200, 120), format!("Version {} is available (you have {}).", rel.tag, env!("CARGO_PKG_VERSION")));
+                ui.colored_label(accent(ui, Color32::from_rgb(90, 200, 120)), format!("Version {} is available (you have {}).", rel.tag, env!("CARGO_PKG_VERSION")));
                 if !rel.notes.trim().is_empty() {
                     egui::CollapsingHeader::new("What's new").show(ui, |ui| {
                         ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
@@ -1941,7 +1966,7 @@ impl Gui {
                 let d = crate::directory::distance_km(a.0, a.1, b.0, b.1);
                 if d / links.max(1) as f64 > crate::route::IMPLAUSIBLE_LINK_KM {
                     let how = if links > 1 { format!(" over {links} links") } else { String::new() };
-                    ui.label(RichText::new(format!("⚠ {d:.0} km")).small().color(Color32::from_rgb(230, 90, 80))).on_hover_text(format!(
+                    ui.label(RichText::new(format!("⚠ {d:.0} km")).small().color(accent(ui, Color32::from_rgb(230, 90, 80)))).on_hover_text(format!(
                         "{d:.0} km{how} is further than LoRa repeaters normally reach (about {:.0} km per link), so a hop near here is probably misidentified.",
                         crate::route::IMPLAUSIBLE_LINK_KM
                     ));
@@ -1970,7 +1995,7 @@ impl Gui {
                     ),
                 };
                 let col = if matches!(rv.sender_source, SenderSource::MapSimilarName(_)) { Color32::from_rgb(230, 150, 90) } else { Color32::GRAY };
-                let r = ui.label(RichText::new(txt).small().color(col));
+                let r = ui.label(RichText::new(txt).small().color(accent(ui, col)));
                 if let Some(t) = tip {
                     r.on_hover_text(t);
                 }
@@ -1992,7 +2017,7 @@ impl Gui {
                     Confidence::Guess(n) => (format!("guess, {n} share this hash"), Color32::LIGHT_RED),
                     Confidence::Unknown => ("no known node".to_string(), Color32::GRAY),
                 };
-                let r = ui.label(RichText::new(txt).small().color(col));
+                let r = ui.label(RichText::new(txt).small().color(accent(ui, col)));
                 if !h.alternatives.is_empty() {
                     r.on_hover_ui(|ui| {
                         ui.label(RichText::new(format!("Other nodes with hash {}:", hex(&h.hash))).strong());
@@ -2043,7 +2068,7 @@ impl Gui {
                     "This route uses 1-byte relay hashes, each shared by many repeaters. Hops marked \"guess\" are the most compact chain that fits, not a certain identification.",
                 )
                 .small()
-                .color(Color32::from_rgb(230, 150, 90)),
+                .color(accent(ui, Color32::from_rgb(230, 150, 90))),
             );
         }
         // Unnamed hops: offer the node directory (or show its state), as under neighbour lists.
@@ -2071,6 +2096,117 @@ impl Gui {
         }
     }
 
+    /// Map of a trace or path discovery: out to the node and back, through each relay.
+    /// Traces colour each link by how well it was heard; path discovery shows the route out
+    /// (blue) and the route back (orange).
+    fn path_map_view(&mut self, ui: &mut egui::Ui, pk: [u8; 32], pm: &crate::app::PathMap) {
+        use map::{Line, Pin};
+        let trace = pm.title == "Trace";
+        // One pin per place (a trace passes each relay twice, and starts and ends with us).
+        let mut pins: Vec<Pin> = Vec::new();
+        let mut pin_points: Vec<Vec<usize>> = Vec::new();
+        let mut places: Vec<(f64, f64)> = Vec::new();
+        for (i, p) in pm.points.iter().enumerate() {
+            let Some(pos) = p.pos else { continue };
+            if let Some(k) = places.iter().position(|q| *q == pos) {
+                pin_points[k].push(i);
+                continue;
+            }
+            let (radius, fill, stroke) = if p.hash.is_empty() {
+                (7.0, Color32::from_rgb(255, 210, 40), egui::Stroke::new(2.0, Color32::from_gray(30)))
+            } else if i == pm.target {
+                (7.0, Color32::from_rgb(40, 120, 230), egui::Stroke::new(1.5, Color32::WHITE))
+            } else {
+                (5.0, Color32::from_rgb(120, 120, 120), egui::Stroke::new(1.5, Color32::WHITE))
+            };
+            let label = format!("{}{}", p.name, if p.unsure { "?" } else { "" });
+            pins.push(Pin { label: Some(label), force_label: true, ..Pin::new(pos.0, pos.1, radius, fill, stroke) });
+            pin_points.push(vec![i]);
+            places.push(pos);
+        }
+        // Links between consecutive placed points; dashed where unplaced relays lie between.
+        let mut lines = Vec::new();
+        let mut prev: Option<(f64, f64)> = None;
+        let mut skipped = false;
+        let mut unplaced = 0;
+        for (i, p) in pm.points.iter().enumerate() {
+            let Some(pos) = p.pos else {
+                skipped = true;
+                if !p.hash.is_empty() {
+                    unplaced += 1;
+                }
+                continue;
+            };
+            if let Some(a) = prev {
+                let returning = i > pm.target;
+                let (colour, width) = if trace {
+                    (p.snr.map(snr_colour).unwrap_or(Color32::GRAY), if returning { 2.0 } else { 4.5 })
+                } else if returning {
+                    (Color32::from_rgb(240, 140, 40), 2.0)
+                } else {
+                    (Color32::from_rgb(40, 120, 230), 4.5)
+                };
+                lines.push(Line { dashed: skipped, ..Line::new(a, pos, egui::Stroke::new(width, colour)) });
+            }
+            prev = Some(pos);
+            skipped = false;
+        }
+        if places.len() < 2 {
+            ui.label(RichText::new("Too few of these nodes have a known location to draw a map.").small().color(Color32::GRAY));
+            return;
+        }
+        let w = ui.available_width().max(220.0);
+        let h = (w * 0.6).clamp(220.0, 420.0);
+        let key = format!("path-{}", hex(&pk[..6]));
+        let tiles_on = self.app.settings.get("map_tiles") == Some("1");
+        let mut st = self.map_states.get(&key).copied();
+        let out = map::show(ui, &mut self.tiles, tiles_on, &mut st, egui::vec2(w, h), &places, &pins, &lines, &[], &|_| None);
+        self.set_map_state(key, st);
+        if let Some(k) = out.hovered {
+            let mut tip = String::new();
+            for &i in &pin_points[k] {
+                let p = &pm.points[i];
+                if !tip.is_empty() {
+                    tip.push('\n');
+                }
+                let step = if i == 0 {
+                    "start".to_string()
+                } else if i == pm.points.len() - 1 {
+                    "end".to_string()
+                } else if i < pm.target {
+                    format!("hop {} out", i)
+                } else if i == pm.target {
+                    "the node".to_string()
+                } else {
+                    format!("hop {} back", i - pm.target)
+                };
+                tip += &format!("{} ({step})", p.name);
+                if !p.hash.is_empty() && i != pm.target {
+                    tip += &format!(" · hash {}", hex(&p.hash));
+                }
+                if let Some(snr) = p.snr {
+                    tip += &format!(" · heard the previous hop at {snr:+.1} dB");
+                }
+                if p.unsure {
+                    tip += " · other nodes share this hash; this is the likeliest";
+                }
+            }
+            egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), egui::Id::new("path_tip"), egui::PopupAnchor::Pointer).show(|ui| {
+                ui.label(tip);
+            });
+        }
+        let mut note = if trace {
+            String::from("Thick lines: the way out; thin: the way back. Colour: how well each hop heard the one before (green ≥ +5 dB, yellow, orange, red < −10 dB).")
+        } else {
+            String::from("Blue: the route out to the node; orange: the route its reply took back.")
+        };
+        if unplaced > 0 {
+            note += &format!(" {unplaced} relay{} without a known location {} skipped (dashed lines).", if unplaced == 1 { "" } else { "s" }, if unplaced == 1 { "is" } else { "are" });
+        }
+        ui.label(RichText::new(note).small().color(Color32::GRAY));
+        self.tiles_checkbox(ui);
+    }
+
     /// Map of a repeater's neighbours: a line to each, coloured by how well the repeater hears it.
     pub(super) fn neighbours_map(&mut self, ui: &mut egui::Ui, pk: [u8; 32], list: &[proto::Neighbour]) {
         use map::{Line, Pin};
@@ -2093,12 +2229,6 @@ impl Gui {
             ui.label(RichText::new("None of these neighbours has a known location, so there is nothing to map.").small().color(Color32::GRAY));
             return;
         }
-        let snr_col = |snr: f32| match snr {
-            s if s >= 5.0 => Color32::from_rgb(70, 190, 100),
-            s if s >= -5.0 => Color32::from_rgb(220, 190, 60),
-            s if s >= -10.0 => Color32::from_rgb(235, 135, 50),
-            _ => Color32::from_rgb(215, 70, 60),
-        };
         let name = self.app.contact(&pk).map(|c| c.name.clone()).unwrap_or_else(|| "this repeater".into());
         let mut pins = Vec::new();
         let mut lines = Vec::new();
@@ -2107,11 +2237,11 @@ impl Gui {
             pins.push(Pin { label: Some(name.clone()), force_label: true, ..Pin::new(c.0, c.1, 7.0, Color32::from_rgb(40, 120, 230), white) });
             fit.push(c);
             for n in &nodes {
-                lines.push(Line::new(c, n.1, egui::Stroke::new(2.5, snr_col(n.2))));
+                lines.push(Line::new(c, n.1, egui::Stroke::new(2.5, snr_colour(n.2))));
             }
         }
         for n in &nodes {
-            pins.push(Pin { label: Some(format!("{} {:+.1}", n.0, n.2)), ..Pin::new(n.1 .0, n.1 .1, 5.0, snr_col(n.2), white) });
+            pins.push(Pin { label: Some(format!("{} {:+.1}", n.0, n.2)), ..Pin::new(n.1 .0, n.1 .1, 5.0, snr_colour(n.2), white) });
         }
         let w = ui.available_width().max(220.0);
         let h = (w * 0.6).clamp(220.0, 420.0);
@@ -2351,7 +2481,77 @@ impl Gui {
         }
         if !m.out {
             self.route_section(ui, key, &m);
+        } else if !m.repeats.is_empty() {
+            self.repeats_map(ui, &m);
         }
+    }
+
+    /// Map of the relays heard repeating one of our messages: a line from us to each, coloured
+    /// by how well we heard it.
+    fn repeats_map(&mut self, ui: &mut egui::Ui, m: &Message) {
+        use map::{Line, Pin};
+        ui.separator();
+        ui.strong("Where the repeats came from");
+        let me = self.app.me.as_ref().filter(|s| s.lat != 0.0 || s.lon != 0.0).map(|s| (s.lat, s.lon));
+        let mut relays: Vec<(String, (f64, f64), f32, bool)> = Vec::new();
+        let mut unplaced = 0;
+        for (h, snr) in &m.repeats {
+            let r = (!h.is_empty()).then(|| self.app.resolve(h, true)).flatten();
+            match r.as_ref().and_then(|r| self.app.node_position(&r.pubkey).map(|p| (r, p.0))) {
+                Some((r, pos)) => relays.push((r.name.clone(), pos, *snr, r.candidates > 1)),
+                None => unplaced += 1,
+            }
+        }
+        if relays.is_empty() {
+            ui.label(RichText::new("None of these relays has a known location, so there is nothing to map.").small().color(Color32::GRAY));
+            return;
+        }
+        let white = egui::Stroke::new(1.5, Color32::WHITE);
+        let mut pins = Vec::new();
+        let mut lines = Vec::new();
+        let mut fit: Vec<(f64, f64)> = relays.iter().map(|r| r.1).collect();
+        if let Some(me) = me {
+            pins.push(Pin { label: Some("you".into()), force_label: true, ..Pin::new(me.0, me.1, 7.0, Color32::from_rgb(255, 210, 40), egui::Stroke::new(2.0, Color32::from_gray(30))) });
+            fit.push(me);
+            for r in &relays {
+                lines.push(Line::new(me, r.1, egui::Stroke::new(2.5, snr_colour(r.2))));
+            }
+        }
+        for r in &relays {
+            let q = if r.3 { "?" } else { "" };
+            pins.push(Pin { label: Some(format!("{}{q} {:+.1}", r.0, r.2)), ..Pin::new(r.1 .0, r.1 .1, 5.0, snr_colour(r.2), white) });
+        }
+        let w = ui.available_width().max(220.0);
+        let h = (w * 0.6).clamp(220.0, (ui.ctx().content_rect().height() * 0.6).max(220.0));
+        let key = format!("repeats-{}", m.id);
+        let tiles_on = self.app.settings.get("map_tiles") == Some("1");
+        let mut st = self.map_states.get(&key).copied();
+        let out = map::show(ui, &mut self.tiles, tiles_on, &mut st, egui::vec2(w, h), &fit, &pins, &lines, &[], &|_| None);
+        self.set_map_state(key, st);
+        if let Some(i) = out.hovered {
+            let first = if me.is_some() { 1 } else { 0 };
+            let tip = match i.checked_sub(first) {
+                None => "You".to_string(),
+                Some(j) => {
+                    let r = &relays[j];
+                    let d = me.map(|me| format!(", {:.0} km from you", crate::directory::distance_km(me.0, me.1, r.1 .0, r.1 .1))).unwrap_or_default();
+                    let unsure = if r.3 { "\nOther nodes share this hash; this is the likeliest (nearest on your radio settings)." } else { "" };
+                    format!("{}\nHeard at {:+.1} dB{d}{unsure}", r.0, r.2)
+                }
+            };
+            egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), egui::Id::new("repeat_tip"), egui::PopupAnchor::Pointer).show(|ui| {
+                ui.label(tip);
+            });
+        }
+        let mut note = String::from("Line colour: how well you heard each repeat (green ≥ +5 dB, yellow, orange, red < −10 dB).");
+        if me.is_none() {
+            note += " Set your location (Settings › Node) to see lines from you.";
+        }
+        if unplaced > 0 {
+            note += &format!(" {unplaced} relay{} without a known location {} not shown.", if unplaced == 1 { "" } else { "s" }, if unplaced == 1 { "is" } else { "are" });
+        }
+        ui.label(RichText::new(note).small().color(Color32::GRAY));
+        self.tiles_checkbox(ui);
     }
 
     fn channel_window(&mut self, ctx: &egui::Context) {
@@ -2559,7 +2759,7 @@ impl eframe::App for Gui {
         if !self.app.toasts.is_empty() {
             egui::Panel::bottom("toasts").show(ui, |ui| {
                 for (t, _) in &self.app.toasts {
-                    ui.label(RichText::new(t).color(Color32::from_rgb(240, 200, 90)));
+                    ui.label(RichText::new(t).color(accent(ui, Color32::from_rgb(240, 200, 90))));
                 }
             });
         }
@@ -2600,10 +2800,41 @@ fn icon(kind: u8) -> &'static str {
     }
 }
 
-fn name_colour(name: &str) -> Color32 {
+/// "5m ago" etc., or "time unknown" when the node's and radio's clocks gave nothing usable.
+fn heard_text(t: u64) -> String {
+    if t == 0 { "time unknown".into() } else { util::ago(t) }
+}
+
+/// Map colour for a link's signal: green ≥ +5 dB, yellow ≥ −5, orange ≥ −10, red below.
+fn snr_colour(snr: f32) -> Color32 {
+    match snr {
+        s if s >= 5.0 => Color32::from_rgb(70, 190, 100),
+        s if s >= -5.0 => Color32::from_rgb(220, 190, 60),
+        s if s >= -10.0 => Color32::from_rgb(235, 135, 50),
+        _ => Color32::from_rgb(215, 70, 60),
+    }
+}
+
+/// A colour for text on the window background: the bright accents used throughout suit the
+/// dark theme; on the light theme they are darkened to stay legible.
+pub(super) fn accent(ui: &egui::Ui, c: Color32) -> Color32 {
+    if ui.visuals().dark_mode {
+        c
+    } else {
+        let d = |v: u8| (v as f32 * 0.6) as u8;
+        Color32::from_rgba_unmultiplied(d(c.r()), d(c.g()), d(c.b()), c.a())
+    }
+}
+
+/// A steady colour per author name: light on the dark theme, deeper on the light one.
+fn name_colour(name: &str, dark: bool) -> Color32 {
     let h = name.bytes().fold(5381u32, |a, b| a.wrapping_mul(33) ^ b as u32);
     let hue = (h % 360) as f32 / 360.0;
-    egui::ecolor::Hsva::new(hue, 0.55, 0.85, 1.0).into()
+    if dark {
+        egui::ecolor::Hsva::new(hue, 0.55, 0.85, 1.0).into()
+    } else {
+        egui::ecolor::Hsva::new(hue, 0.8, 0.5, 1.0).into()
+    }
 }
 
 /// Draw one message, with its right-click menu.
@@ -2612,7 +2843,12 @@ fn bubble(ui: &mut egui::Ui, m: &Message, mono: bool, show_author: bool, app: &A
     let layout = if m.out { Layout::right_to_left(Align::Min) } else { Layout::left_to_right(Align::Min) };
     let max_w = (ui.available_width() * 0.75).max(200.0);
     ui.with_layout(layout, |ui| {
-        let fill = if m.out { Color32::from_rgb(38, 70, 110) } else { ui.visuals().faint_bg_color };
+        // Our own messages: a blue bubble, dark or light to suit the theme (the text colour follows the theme).
+        let fill = match (m.out, ui.visuals().dark_mode) {
+            (true, true) => Color32::from_rgb(38, 70, 110),
+            (true, false) => Color32::from_rgb(208, 226, 248),
+            (false, _) => ui.visuals().faint_bg_color,
+        };
         let mentioned = !m.out && app.me.as_ref().map(|me| !me.name.is_empty() && m.text.contains(&format!("@[{}]", me.name))).unwrap_or(false);
         let stroke = if mentioned { egui::Stroke::new(1.5, Color32::from_rgb(240, 200, 90)) } else { egui::Stroke::NONE };
         let r = egui::Frame::new().fill(fill).stroke(stroke).corner_radius(8.0).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
@@ -2624,7 +2860,7 @@ fn bubble(ui: &mut egui::Ui, m: &Message, mono: bool, show_author: bool, app: &A
                         Some(r) if r.candidates == 1 => r.name,
                         _ => m.author.clone(),
                     };
-                    ui.label(RichText::new(&shown).strong().color(name_colour(&m.author)));
+                    ui.label(RichText::new(&shown).strong().color(name_colour(&m.author, ui.visuals().dark_mode)));
                 }
                 let mut t = RichText::new(&m.text);
                 if mono || m.txt_type == proto::TXT_CLI_DATA {
@@ -2726,7 +2962,7 @@ fn bubble(ui: &mut egui::Ui, m: &Message, mono: bool, show_author: bool, app: &A
                 }
             }
             ui.separator();
-            if ui.button(RichText::new("Delete message").color(Color32::LIGHT_RED)).clicked() {
+            if ui.button(RichText::new("Delete message").color(accent(ui, Color32::LIGHT_RED))).clicked() {
                 pick(MsgAction::Delete(m.id));
                 ui.close();
             }
@@ -2799,7 +3035,7 @@ mod tests {
         let ctx = egui::Context::default();
         let _fonts = crate::fonts::Fonts::install(&ctx);
         let mut rect = egui::Rect::NOTHING;
-        let mut frame = |events: Vec<egui::Event>, rect: &mut egui::Rect| {
+        let frame = |events: Vec<egui::Event>, rect: &mut egui::Rect| {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
                 events,
@@ -2895,5 +3131,30 @@ mod tests {
         let (circles, slowest) = map_page_frames(80_000, true);
         eprintln!("map page, 80k nodes, zoomed in: {circles} circles, slowest frame {slowest:?}");
         assert!(circles < 2000, "{circles} circles");
+    }
+
+    #[test]
+    fn ui_glyphs_lists_every_symbol_the_app_uses() {
+        let mut missing = std::collections::BTreeSet::new();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut dirs = vec![src];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                    continue;
+                }
+                if p.extension().is_none_or(|x| x != "rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&p).unwrap();
+                let code = text.split("#[cfg(test)]\nmod tests").next().unwrap();
+                for line in code.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                    missing.extend(line.chars().filter(|c| !c.is_ascii() && !c.is_whitespace() && !UI_GLYPHS.contains(*c)));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "add to UI_GLYPHS: {}", missing.into_iter().collect::<String>());
     }
 }

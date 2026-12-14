@@ -181,6 +181,8 @@ fn candidates(c: char) -> Vec<(PathBuf, u32)> {
                 "NotoEmoji-Regular.ttf",
                 "Symbola.ttf",
                 "Apple Symbols.ttf",
+                "ZapfDingbats.ttf",
+                "Menlo.ttc",
                 "Hiragino Sans GB.ttc",
                 "AppleSDGothicNeo.ttc",
                 "Arial Unicode.ttf",

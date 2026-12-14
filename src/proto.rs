@@ -207,15 +207,12 @@ pub struct Contact {
 }
 
 impl Contact {
-    /// When the node was last heard. An advert carries the node's own clock, which can be
-    /// badly wrong; a time in the future falls back to when our radio stored the advert.
+    /// When the node was last heard (0 if unknown). The advert carries the node's own clock and
+    /// `lastmod` the radio's at the time, and either can be badly wrong: times in the future are
+    /// ignored, and the later of the rest is used.
     pub fn heard(&self) -> u64 {
-        let advert = self.last_advert as u64;
-        if advert > crate::util::now() + 600 {
-            self.lastmod as u64
-        } else {
-            advert
-        }
+        let limit = crate::util::now() + 600;
+        [self.last_advert as u64, self.lastmod as u64].into_iter().filter(|&t| t <= limit).max().unwrap_or(0)
     }
 
     pub fn is_favourite(&self) -> bool {
@@ -297,7 +294,8 @@ pub enum Frame {
     Trace { tag: u32, flags: u8, hashes: Vec<u8>, snrs: Vec<i8>, final_snr: f32 },
     NewAdvert(Contact),
     Telemetry { prefix: [u8; 6], data: Vec<u8> },
-    PathDiscovery { prefix: [u8; 6], out_path: Vec<u8>, in_path: Vec<u8> },
+    /// Paths as relay hashes (`*_size` bytes each): out = ours to the node, in = the node's back to us.
+    PathDiscovery { prefix: [u8; 6], out_path: Vec<u8>, out_size: usize, in_path: Vec<u8>, in_size: usize },
     ContactDeleted([u8; 32]),
     ContactsFull,
     Other(u8),
@@ -508,12 +506,12 @@ pub fn parse(b: &[u8]) -> Option<Frame> {
             r.u8()?;
             let prefix = r.arr()?;
             let ol = r.u8()?;
-            let (n, s) = path_dims(ol);
-            let out_path = r.bytes(n * s)?.to_vec();
+            let (n, out_size) = path_dims(ol);
+            let out_path = r.bytes(n * out_size)?.to_vec();
             let il = r.u8()?;
-            let (n, s) = path_dims(il);
-            let in_path = r.bytes(n * s)?.to_vec();
-            Frame::PathDiscovery { prefix, out_path, in_path }
+            let (n, in_size) = path_dims(il);
+            let in_path = r.bytes(n * in_size)?.to_vec();
+            Frame::PathDiscovery { prefix, out_path, out_size, in_path, in_size }
         }
         PUSH_CONTACT_DELETED => Frame::ContactDeleted(r.arr()?),
         PUSH_CONTACTS_FULL => Frame::ContactsFull,

@@ -1,6 +1,7 @@
 //! "Manage" window: remote administration of a logged-in repeater, room server or sensor,
 //! done over the node's command line (one queued command at a time) and binary requests.
 
+use super::accent;
 use super::*;
 
 #[derive(PartialEq, Clone, Copy)]
@@ -105,10 +106,10 @@ impl Gui {
             let logged = self.app.remotes.get(&pk).and_then(|r| r.logged_in);
             match logged {
                 None => {
-                    ui.colored_label(Color32::from_rgb(240, 200, 90), "Not logged in. Log in as admin in the chat window first; the node ignores commands otherwise.");
+                    ui.colored_label(accent(ui, Color32::from_rgb(240, 200, 90)), "Not logged in. Log in as admin in the chat window first; the node ignores commands otherwise.");
                 }
                 Some(false) => {
-                    ui.colored_label(Color32::from_rgb(240, 200, 90), "Logged in without admin rights: most settings and actions need an admin login.");
+                    ui.colored_label(accent(ui, Color32::from_rgb(240, 200, 90)), "Logged in without admin rights: most settings and actions need an admin login.");
                 }
                 Some(true) => {}
             }
@@ -176,7 +177,7 @@ impl Gui {
     fn result_label(&self, ui: &mut egui::Ui, pk: &[u8; 32], key: &str) {
         if let Some(r) = self.admin_result(pk, key) {
             let ok = r.to_lowercase().starts_with("ok") || r.starts_with("password now");
-            ui.label(RichText::new(r).small().color(if ok { Color32::from_rgb(90, 200, 120) } else { Color32::from_rgb(240, 200, 90) }));
+            ui.label(RichText::new(r).small().color(accent(ui, if ok { Color32::from_rgb(90, 200, 120) } else { Color32::from_rgb(240, 200, 90) })));
         }
     }
 
@@ -394,7 +395,7 @@ impl Gui {
             self.result_label(ui, &pk, "tempradio");
         });
         ui.add_space(6.0);
-        ui.strong(RichText::new("Restart & maintenance").color(Color32::LIGHT_RED));
+        ui.strong(RichText::new("Restart & maintenance").color(accent(ui, Color32::LIGHT_RED)));
         self.action_row(ui, pk, "Reboot", "reboot", "Restart the node", Some("Reboot this node now?"));
         self.action_row(ui, pk, "Start OTA update", "start ota", "Put the node into over-the-air firmware update mode", Some("Start an over-the-air firmware update on this node? It stops working as a node until updated or restarted."));
         self.action_row(ui, pk, "Shut down", "shutdown", "Power the node off", Some("Shut this node down? It can only be restarted by someone with physical access to it."));

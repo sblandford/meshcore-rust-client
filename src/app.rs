@@ -173,12 +173,16 @@ impl ChannelKind {
 pub struct Remote {
     pub logged_in: Option<bool>,
     pub busy: Option<&'static str>,
+    /// Which try of the current request (with `busy`), e.g. (2, 3).
+    pub attempt: (u32, u32),
     pub status: Vec<(String, String)>,
     pub status_at: u64,
     pub telemetry: Vec<(String, String)>,
     pub telemetry_at: u64,
     pub trace: Option<String>,
     pub discovery: Option<String>,
+    /// The last trace or path discovery, hop by hop, for its map.
+    pub path_map: Option<PathMap>,
     pub ping: Option<String>,
     pub neighbours: Option<(u16, Vec<proto::Neighbour>, u64)>,
     pub owner: Option<String>,
@@ -239,6 +243,29 @@ const DIRECT_GETS: &[&str] = &["ver", "board", "clock", "power", "powersaving", 
 const CLI_RETRIES: u8 = 2;
 
 /// How long to wait for a command-line reply, given the radio's round-trip estimate.
+/// A request to a remote node (login, status, telemetry, neighbours, trace…). The radio keeps
+/// track of only one at a time (each new one makes it forget the last), so they are sent one
+/// after another. Nodes may not answer at all (out of reach, or a wrong password), so each
+/// waits for the radio's round-trip estimate for its route, then is tried again.
+struct RemoteJob {
+    pk: [u8; 32],
+    frame: Vec<u8>,
+    expect: Expect,
+    /// Shown while it runs, e.g. "Requesting status…".
+    what: &'static str,
+    /// 1 for the first try.
+    attempt: u32,
+    /// When to give up on this try (set once the radio reports it sent).
+    deadline: Option<Instant>,
+    /// Whether the last try may forget the stored route and flood (not for traces, which
+    /// follow an explicit path).
+    reroute: bool,
+}
+
+/// Tries per remote request unless set otherwise (setting "remote_attempts", 1–10); the last
+/// goes by flood in case the stored route is broken.
+pub const REMOTE_ATTEMPTS: u32 = 5;
+
 fn cli_timeout(est_ms: u32) -> Duration {
     Duration::from_millis((est_ms as u64 * 3 / 2 + 1500).clamp(3000, 40_000))
 }
@@ -263,6 +290,27 @@ pub struct Resolved {
     pub lon: f32,
 }
 
+/// A trace or path discovery laid out for a map: points from us, through the relays and the
+/// node, and back to us.
+#[derive(Clone, Debug)]
+pub struct PathMap {
+    pub title: &'static str,
+    pub points: Vec<PathPoint>,
+    /// Index of the node itself in `points`.
+    pub target: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct PathPoint {
+    pub name: String,
+    pub hash: Vec<u8>,
+    pub pos: Option<(f64, f64)>,
+    /// How well this point heard the previous one (traces only).
+    pub snr: Option<f32>,
+    /// Several nodes share the hash; this is the likeliest.
+    pub unsure: bool,
+}
+
 /// Kinds of binary request sent to repeaters.
 pub const BIN_NEIGHBOURS: u8 = 1;
 pub const BIN_OWNER: u8 = 2;
@@ -282,7 +330,7 @@ pub enum Conn {
 }
 
 /// What a queued command's reply means to us.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Expect {
     Quiet,
     Label(String),
@@ -296,7 +344,7 @@ enum Expect {
     Dm(ChatKey, u64),
     ChannelMsg(ChatKey, u64),
     Login([u8; 32]),
-    Remote([u8; 32], &'static str),
+    Remote([u8; 32]),
     Trace([u8; 32]),
     Export(String),
     Stats(u8),
@@ -394,7 +442,9 @@ pub struct App {
     pub dir_status: Option<String>,
     dir_job: Option<Arc<std::sync::Mutex<Option<Result<crate::directory::Directory, String>>>>>,
     /// Login attempts awaiting a reply: (password used, remember it on success).
-    pending_login: HashMap<[u8; 32], (String, bool)>,
+    /// Remote requests waiting their turn, and the one awaiting a reply.
+    remote_queue: VecDeque<RemoteJob>,
+    remote_inflight: Option<RemoteJob>,
     /// Contacts whose direct messages are dropped.
     pub blocked_keys: Vec<[u8; 32]>,
     /// Sender names whose channel / room-server posts are dropped.
@@ -768,7 +818,8 @@ impl App {
             directory: None,
             dir_status: None,
             dir_job: None,
-            pending_login: HashMap::new(),
+            remote_queue: VecDeque::new(),
+            remote_inflight: None,
             blocked_keys: Vec::new(),
             blocked_names: Vec::new(),
             selected: None,
@@ -952,6 +1003,13 @@ impl App {
                     }
                     self.cli_queue.clear();
                     self.cli_inflight.clear();
+                    // Remote requests die with the connection.
+                    let pks: Vec<[u8; 32]> = self.remote_queue.drain(..).map(|j| j.pk).chain(self.remote_inflight.take().map(|j| j.pk)).collect();
+                    for pk in pks {
+                        let r = self.remote(pk);
+                        r.busy = None;
+                        r.attempt = (0, 0);
+                    }
                     self.conn = Conn::Disconnected;
                     self.queue.clear();
                     self.inflight = None;
@@ -971,6 +1029,7 @@ impl App {
             }
         }
         self.check_acks();
+        self.pump_remote();
         self.pump_cli();
         self.poll_directory();
         self.poll_update();
@@ -1124,13 +1183,11 @@ impl App {
                 }
             }
             (Expect::ChannelMsg(key, id), Frame::Ok) => self.set_status(key, id, Status::Sent),
-            (Expect::Login(pk), Frame::Sent { .. }) => {
-                self.remote(pk).busy = Some("Logging in…");
+            (Expect::Login(pk), Frame::Sent { timeout_ms, flood, .. }) | (Expect::Remote(pk), Frame::Sent { timeout_ms, flood, .. }) => {
+                self.remote_sent(pk, timeout_ms, flood);
             }
-            (Expect::Remote(pk, what), Frame::Sent { .. }) => {
-                self.remote(pk).busy = Some(what);
-            }
-            (Expect::Trace(pk), Frame::Sent { tag, .. }) => {
+            (Expect::Trace(pk), Frame::Sent { tag, timeout_ms, flood }) => {
+                self.remote_sent(pk, timeout_ms, flood);
                 let ping = self.traces.get(&tag).map(|t| t.ping).unwrap_or(false);
                 if let Some(t) = self.traces.get_mut(&tag) {
                     t.sent = Instant::now(); // round-trip time is measured from here
@@ -1171,7 +1228,8 @@ impl App {
                     f.timeout = cli_timeout(timeout_ms);
                 }
             }
-            (Expect::Binary(pk, kind), Frame::Sent { tag, .. }) => {
+            (Expect::Binary(pk, kind), Frame::Sent { tag, timeout_ms, flood }) => {
+                self.remote_sent(pk, timeout_ms, flood);
                 self.binary_pending.insert(tag, (pk, kind));
                 self.remote(pk).busy = Some(match kind {
                     BIN_NEIGHBOURS => "Requesting neighbours…",
@@ -1212,8 +1270,10 @@ impl App {
                 }
             }
             Expect::Cli => self.toast(format!("Command failed: {why} (the local console needs firmware v1.18 or later)")),
-            Expect::Login(pk) | Expect::Remote(pk, _) | Expect::Trace(pk) | Expect::Binary(pk, _) => {
-                self.pending_login.remove(&pk);
+            Expect::Login(pk) | Expect::Remote(pk) | Expect::Trace(pk) | Expect::Binary(pk, _) => {
+                if self.remote_inflight.as_ref().is_some_and(|j| j.pk == pk) {
+                    self.remote_inflight = None;
+                }
                 self.remote(pk).busy = None;
                 self.toast(format!("Request failed: {why}"));
             }
@@ -1228,6 +1288,25 @@ impl App {
     }
 
     fn on_push(&mut self, f: Frame) {
+        // A reply from a remote node ends the request waiting for it.
+        let answered = match &f {
+            Frame::BinaryResponse { tag, .. } => self.binary_pending.get(tag).map(|p| p.0),
+            Frame::Trace { tag, .. } => self.traces.get(tag).map(|t| t.pk),
+            Frame::LoginSuccess { prefix, .. } | Frame::LoginFail { prefix } | Frame::StatusResponse { prefix, .. } | Frame::Telemetry { prefix, .. } | Frame::PathDiscovery { prefix, .. } => {
+                self.contact_by_prefix(prefix).map(|c| c.pubkey)
+            }
+            _ => None,
+        };
+        self.handle_push(f);
+        if let Some(pk) = answered {
+            if self.remote_inflight.as_ref().is_some_and(|j| j.pk == pk) {
+                self.remote_inflight = None;
+                self.remote(pk).attempt = (0, 0);
+            }
+        }
+    }
+
+    fn handle_push(&mut self, f: Frame) {
         match f {
             Frame::MsgWaiting => {
                 if !self.syncing {
@@ -1279,11 +1358,6 @@ impl App {
                     let r = self.remote(pk);
                     r.logged_in = Some(admin);
                     r.busy = None;
-                    if let Some((pw, true)) = self.pending_login.remove(&pk) {
-                        if !pw.is_empty() {
-                            self.passwords.set(pk, &pw);
-                        }
-                    }
                     let name = self.name_of(&pk);
                     self.toast(format!("Logged in to {name}{}", if admin { " (admin)" } else { "" }));
                 }
@@ -1293,15 +1367,10 @@ impl App {
                     let r = self.remote(pk);
                     r.logged_in = None;
                     r.busy = None;
-                    let used = self.pending_login.remove(&pk).map(|p| p.0);
-                    if used.is_some() && used.as_deref() == self.passwords.get(&pk) {
-                        // The saved password no longer works (e.g. it was changed on the node).
-                        self.passwords.remove(&pk);
-                        let name = self.name_of(&pk);
-                        self.toast(format!("Login failed: the saved password for {name} was rejected, so it has been forgotten"));
-                    } else {
-                        self.toast("Login failed – wrong password?".into());
-                    }
+                    // An explicit refusal (rare: nodes normally ignore a wrong password). The saved
+                    // password is kept; the user can forget it if it really has changed.
+                    let name = self.name_of(&pk);
+                    self.toast(format!("{name} refused the login"));
                 }
             }
             Frame::StatusResponse { prefix, data } => {
@@ -1320,11 +1389,15 @@ impl App {
                     r.busy = None;
                 }
             }
-            Frame::PathDiscovery { prefix, out_path, in_path } => {
+            Frame::PathDiscovery { prefix, out_path, out_size, in_path, in_size } => {
                 if let Some(pk) = self.contact_by_prefix(&prefix).map(|c| c.pubkey) {
-                    let fmt = |p: &[u8]| if p.is_empty() { "direct".to_string() } else { p.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" → ") };
+                    let fmt = |p: &[u8], sz: usize| if p.is_empty() { "direct".to_string() } else { p.chunks(sz.max(1)).map(hex).collect::<Vec<_>>().join(" → ") };
+                    let text = format!("Outbound: {}\nReturn: {}", fmt(&out_path, out_size), fmt(&in_path, in_size));
+                    let chunks = |p: &[u8], sz: usize| p.chunks(sz.max(1)).map(|h| h.to_vec()).collect::<Vec<_>>();
+                    let map = self.path_map("Path discovery", pk, chunks(&out_path, out_size), chunks(&in_path, in_size), &[], None);
                     let r = self.remote(pk);
-                    r.discovery = Some(format!("Outbound: {}\nReturn: {}", fmt(&out_path), fmt(&in_path)));
+                    r.discovery = Some(text);
+                    r.path_map = Some(map);
                     r.busy = None;
                     self.push(proto::with_key(30, &pk), Expect::OneContact);
                 }
@@ -1353,8 +1426,16 @@ impl App {
                     }
                     s += &format!(" → me ({final_snr:+.1} dB)");
                     self.note(format!("Trace to {}: {s}", self.name_of(&pk)));
+                    // The trace path is the route out, the node, then the route back reversed.
+                    let all: Vec<Vec<u8>> = hashes.chunks(sz).map(|h| h.to_vec()).collect();
+                    let half = all.len() / 2;
+                    let out: Vec<Vec<u8>> = all[..half].to_vec();
+                    let back: Vec<Vec<u8>> = all[half + 1..].to_vec();
+                    let snr: Vec<f32> = snrs.iter().map(|v| *v as f32 / 4.0).collect();
+                    let map = self.path_map("Trace", pk, out, back, &snr, Some(final_snr));
                     let r = self.remote(pk);
                     r.trace = Some(s);
+                    r.path_map = Some(map);
                     r.busy = None;
                 }
             }
@@ -1592,6 +1673,53 @@ impl App {
         h
     }
 
+    /// Lay out a trace or path discovery: `out` relays from us to node `pk`, `back` relays from
+    /// it to us. Shared hashes are resolved like received routes; a trace goes back the way it
+    /// came, so its return is the outward route reversed when the hashes match.
+    fn path_map(&self, title: &'static str, pk: [u8; 32], out: Vec<Vec<u8>>, back: Vec<Vec<u8>>, snrs: &[f32], final_snr: Option<f32>) -> PathMap {
+        let me = self.me.as_ref().filter(|s| s.lat != 0.0 || s.lon != 0.0).map(|s| (s.lat, s.lon));
+        let target = self.node_position(&pk).map(|p| p.0);
+        // Hop i of a path from us is i + 1 links away; of a path to us, n − i.
+        let solve = |hashes: &[Vec<u8>], from, to, outward: bool| {
+            let n = hashes.len();
+            let cands = hashes
+                .iter()
+                .enumerate()
+                .map(|(i, h)| {
+                    let links = if outward { i + 1 } else { n - i };
+                    self.hop_candidates(h, (links as f64 * 60.0).clamp(100.0, 600.0))
+                })
+                .collect();
+            crate::route::solve(hashes, cands, from, to)
+        };
+        let out_hops = solve(&out, me, target, true);
+        let mirrored: Vec<Vec<u8>> = out.iter().rev().cloned().collect();
+        let back_hops = if back == mirrored { out_hops.iter().rev().cloned().collect() } else { solve(&back, target, me, false) };
+        let point = |h: &crate::route::Hop| PathPoint {
+            name: h.chosen.as_ref().map(|c| c.name.clone()).unwrap_or_else(|| hex(&h.hash)),
+            hash: h.hash.clone(),
+            pos: h.chosen.as_ref().and_then(|c| c.pos),
+            snr: None,
+            unsure: matches!(h.confidence, crate::route::Confidence::Guess(_) | crate::route::Confidence::BestFit(_)),
+        };
+        let mut points = vec![PathPoint { name: "you".into(), hash: Vec::new(), pos: me, snr: None, unsure: false }];
+        points.extend(out_hops.iter().map(point));
+        let target_idx = points.len();
+        points.push(PathPoint { name: self.name_of(&pk), hash: pk[..1].to_vec(), pos: target, snr: None, unsure: false });
+        points.extend(back_hops.iter().map(point));
+        points.push(PathPoint { name: "you".into(), hash: Vec::new(), pos: me, snr: None, unsure: false });
+        // Trace SNRs: each relay (and the node) as it heard the previous one; we heard the last.
+        for (i, s) in snrs.iter().enumerate() {
+            if let Some(p) = points.get_mut(i + 1) {
+                p.snr = Some(*s);
+            }
+        }
+        if let Some(p) = points.last_mut() {
+            p.snr = final_snr;
+        }
+        PathMap { title, points, target: target_idx }
+    }
+
     /// Name the hops of a route, resolving shared hashes geographically.
     pub fn route_hops(&self, p: &HeardPath, sender: Option<(f64, f64)>) -> Vec<crate::route::Hop> {
         let me = self.me.as_ref().filter(|s| s.lat != 0.0 || s.lon != 0.0).map(|s| (s.lat, s.lon));
@@ -1802,11 +1930,99 @@ impl App {
         Ok(())
     }
 
-    /// Log in to a repeater or room server; with `remember`, the password is saved on success.
+    /// Log in to a repeater or room server, retrying if no reply comes. With `remember`, the
+    /// password is saved straight away: a node that doesn't answer is usually just out of reach
+    /// (it doesn't answer a wrong password either, so the two can't be told apart).
     pub fn login(&mut self, pk: [u8; 32], password: &str, remember: bool) {
-        self.pending_login.insert(pk, (password.to_string(), remember));
-        self.remote(pk).busy = Some("Logging in…");
-        self.push(proto::login(&pk, password), Expect::Login(pk));
+        if remember && !password.is_empty() {
+            self.passwords.set(pk, password);
+        }
+        self.remote_request(pk, proto::login(&pk, password), Expect::Login(pk), "Logging in…", true);
+    }
+
+    /// How many times a request to a remote node is tried (Settings › Node).
+    pub fn remote_attempts(&self) -> u32 {
+        self.settings.get("remote_attempts").and_then(|v| v.parse().ok()).unwrap_or(REMOTE_ATTEMPTS).clamp(1, 10)
+    }
+
+    /// Queue a request to a remote node (see [`RemoteJob`]).
+    fn remote_request(&mut self, pk: [u8; 32], frame: Vec<u8>, expect: Expect, what: &'static str, reroute: bool) {
+        // Asking again for the same thing replaces a request still waiting its turn.
+        self.remote_queue.retain(|j| !(j.pk == pk && j.what == what));
+        self.remote_queue.push_back(RemoteJob { pk, frame, expect, what, attempt: 1, deadline: None, reroute });
+        let attempts = self.remote_attempts();
+        let r = self.remote(pk);
+        if r.busy.is_none() {
+            r.busy = Some(what);
+            r.attempt = (1, attempts);
+        }
+        self.pump_remote();
+    }
+
+    /// The radio has sent the request in flight: wait for its round-trip estimate (which
+    /// allows for the route's hops), with room for the node to answer.
+    fn remote_sent(&mut self, pk: [u8; 32], timeout_ms: u32, flood: bool) {
+        let wait = cli_timeout(timeout_ms);
+        let Some(job) = self.remote_inflight.as_mut().filter(|j| j.pk == pk) else { return };
+        job.deadline = Some(Instant::now() + wait);
+        let (what, attempt) = (job.what, job.attempt);
+        let how = if flood { "by flood" } else { "direct" };
+        self.note(format!("{} {}: sent {how} (try {attempt} of {}); waiting up to {:.1} s", self.name_of(&pk), what.trim_end_matches('…'), self.remote_attempts(), wait.as_secs_f32()));
+    }
+
+    /// Start the next remote request if none is waiting for a reply; retry or give up on
+    /// one whose reply is overdue.
+    fn pump_remote(&mut self) {
+        let attempts = self.remote_attempts();
+        if let Some(job) = self.remote_inflight.as_mut() {
+            if job.deadline.is_none_or(|d| d > Instant::now()) {
+                return;
+            }
+            let pk = job.pk;
+            if job.attempt >= attempts || self.conn != Conn::Connected {
+                let (what, tries) = (job.what, job.attempt);
+                self.remote_inflight = None;
+                let r = self.remote(pk);
+                r.busy = None;
+                r.attempt = (0, 0);
+                let name = self.name_of(&pk);
+                let hint = if what == "Logging in…" { " (or the password may be wrong: nodes don't answer a wrong password)" } else { "" };
+                self.toast(format!("No reply from {name} to \"{}\" after {tries} tries – it may be out of reach{hint}", what.trim_end_matches('…')));
+            } else {
+                job.attempt += 1;
+                job.deadline = None;
+                let (attempt, frame, expect, reroute) = (job.attempt, job.frame.clone(), job.expect.clone(), job.reroute);
+                self.note(format!("No reply from {}; trying again ({attempt} of {attempts})", self.name_of(&pk)));
+                if attempt == attempts && reroute {
+                    // Last try: forget the stored route so the radio floods.
+                    self.push(proto::with_key(proto::CMD_RESET_PATH, &pk), Expect::Quiet);
+                }
+                self.remote(pk).attempt = (attempt, attempts);
+                self.push(frame, expect);
+                return;
+            }
+        }
+        if self.conn != Conn::Connected {
+            return;
+        }
+        if let Some(job) = self.remote_queue.pop_front() {
+            let r = self.remote(job.pk);
+            r.busy = Some(job.what);
+            r.attempt = (1, attempts);
+            self.push(job.frame.clone(), job.expect.clone());
+            self.remote_inflight = Some(job);
+        }
+    }
+
+    /// Stop waiting for (and retrying) requests to a node.
+    pub fn cancel_remote(&mut self, pk: [u8; 32]) {
+        self.remote_queue.retain(|j| j.pk != pk);
+        if self.remote_inflight.as_ref().is_some_and(|j| j.pk == pk) {
+            self.remote_inflight = None;
+        }
+        let r = self.remote(pk);
+        r.busy = None;
+        r.attempt = (0, 0);
     }
 
     pub fn forget_password(&mut self, pk: [u8; 32]) {
@@ -1821,15 +2037,16 @@ impl App {
     }
 
     pub fn request_status(&mut self, pk: [u8; 32]) {
-        self.push(proto::with_key(proto::CMD_SEND_STATUS_REQ, &pk), Expect::Remote(pk, "Requesting status…"));
+        self.remote_request(pk, proto::with_key(proto::CMD_SEND_STATUS_REQ, &pk), Expect::Remote(pk), "Requesting status…", true);
     }
 
     pub fn request_telemetry(&mut self, pk: [u8; 32]) {
-        self.push(proto::telemetry_req(&pk), Expect::Remote(pk, "Requesting telemetry…"));
+        self.remote_request(pk, proto::telemetry_req(&pk), Expect::Remote(pk), "Requesting telemetry…", true);
     }
 
     pub fn path_discovery(&mut self, pk: [u8; 32]) {
-        self.push(proto::path_discovery(&pk), Expect::Remote(pk, "Discovering path…"));
+        // Path discovery floods anyway.
+        self.remote_request(pk, proto::path_discovery(&pk), Expect::Remote(pk), "Discovering path…", false);
     }
 
     /// Trace the known route to a repeater and back again.
@@ -1878,7 +2095,7 @@ impl App {
         } else {
             r.trace = None;
         }
-        self.push(proto::trace(tag, flags, &path), Expect::Trace(pk));
+        self.remote_request(pk, proto::trace(tag, flags, &path), Expect::Trace(pk), if ping { "Pinging…" } else { "Tracing…" }, false);
         Ok(())
     }
 
@@ -1934,7 +2151,7 @@ impl App {
 
     pub fn request_acl(&mut self, pk: [u8; 32]) {
         let r = util::rand_u32().to_le_bytes();
-        self.push(proto::binary_req(&pk, &[0x05, 0, 0, r[0], r[1], r[2], r[3]]), Expect::Binary(pk, BIN_ACL));
+        self.remote_request(pk, proto::binary_req(&pk, &[0x05, 0, 0, r[0], r[1], r[2], r[3]]), Expect::Binary(pk, BIN_ACL), "Requesting access list…", true);
     }
 
     fn pump_cli(&mut self) {
@@ -2059,11 +2276,11 @@ impl App {
     }
 
     pub fn request_neighbours(&mut self, pk: [u8; 32]) {
-        self.push(proto::neighbours_req(&pk, 20), Expect::Binary(pk, BIN_NEIGHBOURS));
+        self.remote_request(pk, proto::neighbours_req(&pk, 20), Expect::Binary(pk, BIN_NEIGHBOURS), "Requesting neighbours…", true);
     }
 
     pub fn request_owner(&mut self, pk: [u8; 32]) {
-        self.push(proto::owner_req(&pk), Expect::Binary(pk, BIN_OWNER));
+        self.remote_request(pk, proto::owner_req(&pk), Expect::Binary(pk, BIN_OWNER), "Requesting owner info…", true);
     }
 
     pub fn request_advert_path(&mut self, pk: [u8; 32]) {
@@ -2784,7 +3001,7 @@ mod tests {
     }
 
     #[test]
-    fn login_saves_and_forgets_passwords() {
+    fn login_remembers_passwords_and_retries() {
         let mut app = test_app();
         let pk = [0x6b; 32];
         app.contacts.push(Contact {
@@ -2805,27 +3022,51 @@ mod tests {
             f.extend_from_slice(&pk[..6]);
             app.on_frame(&f);
         };
-        let fail = |app: &mut App| {
-            let mut f = vec![proto::PUSH_LOGIN_FAIL, 0];
-            f.extend_from_slice(&pk[..6]);
-            app.on_frame(&f);
-        };
         // Not remembered when the box is unticked.
         app.login(pk, "first", false);
         success(&mut app);
         assert_eq!(app.passwords.get(&pk), None);
-        // Remembered after a successful login.
+        // Remembered as soon as it is tried: no reply usually just means out of reach.
         app.login(pk, "secret", true);
-        success(&mut app);
         assert_eq!(app.passwords.get(&pk), Some("secret"));
-        // A wrong *typed* password doesn't discard the saved one.
-        app.login(pk, "typo", true);
-        fail(&mut app);
+        // An explicit refusal doesn't forget it either.
+        let mut f = vec![proto::PUSH_LOGIN_FAIL, 0];
+        f.extend_from_slice(&pk[..6]);
+        app.on_frame(&f);
         assert_eq!(app.passwords.get(&pk), Some("secret"));
-        // The saved password being rejected forgets it.
-        app.login(pk, "secret", true);
-        fail(&mut app);
-        assert_eq!(app.passwords.get(&pk), None);
+
+        // (Not connected, so those logins were only queued.)
+        assert!(app.remote_inflight.is_none());
+        app.remote_queue.clear();
+
+        // Requests go one at a time; with no reply, each is tried again after the radio's
+        // estimate, then given up.
+        app.conn = Conn::Connected;
+        app.request_status(pk);
+        app.request_neighbours(pk);
+        assert_eq!(app.remote_inflight.as_ref().map(|j| j.what), Some("Requesting status…"));
+        assert_eq!(app.remote_queue.len(), 1);
+        app.on_reply(Expect::Remote(pk), Frame::Sent { flood: false, tag: 0, timeout_ms: 1000 });
+        let wait = app.remote_inflight.as_ref().unwrap().deadline.unwrap() - Instant::now();
+        assert!(wait > Duration::from_millis(2500) && wait <= Duration::from_secs(3), "{wait:?}");
+        app.remote_inflight.as_mut().unwrap().deadline = Some(Instant::now());
+        app.pump_remote();
+        assert_eq!(app.remote_inflight.as_ref().unwrap().attempt, 2);
+        assert_eq!(app.remotes[&pk].attempt, (2, app.remote_attempts()));
+        // A reply ends it, and the next request starts.
+        let mut f = vec![proto::PUSH_STATUS_RESPONSE, 0];
+        f.extend_from_slice(&pk[..6]);
+        f.extend_from_slice(&[0; 52]);
+        app.on_frame(&f);
+        assert_eq!(app.remote_inflight.as_ref().map(|j| j.what), None);
+        app.pump_remote();
+        assert_eq!(app.remote_inflight.as_ref().map(|j| j.what), Some("Requesting neighbours…"));
+        // After the last try it gives up.
+        let job = app.remote_inflight.as_mut().unwrap();
+        (job.attempt, job.deadline) = (REMOTE_ATTEMPTS, Some(Instant::now())); // the default
+        app.pump_remote();
+        assert!(app.remote_inflight.is_none());
+        assert_eq!(app.remotes[&pk].busy, None);
     }
 
     #[test]
@@ -2958,6 +3199,36 @@ mod tests {
         assert_eq!(url_decode("a%20b+c%2Fd"), "a b c/d");
         assert_eq!(url_decode(&url_encode("Hello #mesh/1")), "Hello #mesh/1");
         assert_eq!(url_decode("100%"), "100%");
+    }
+
+    #[test]
+    fn trace_map_goes_out_and_back() {
+        use crate::directory::{DirNode, Directory};
+        let mut app = test_app();
+        if let Some(me) = app.me.as_mut() {
+            (me.lat, me.lon, me.freq_khz, me.bw_hz, me.sf) = (51.50, -0.10, 869_618, 62_500, 8);
+        }
+        let now = util::now() as u32;
+        let node = |first: u8, name: &str, lat: f32, lon: f32| {
+            let mut pubkey = [first; 32];
+            pubkey[1] = 0x77;
+            DirNode { pubkey, kind: 2, name: name.into(), lat, lon, last_advert: now, freq_khz: 869_618, bw_hz: 62_500, sf: 8, cr: 8 }
+        };
+        let mut nodes = vec![node(0x11, "Relay A", 51.55, -0.12), node(0x22, "Relay B", 51.62, -0.15), node(0x33, "Hilltop", 51.70, -0.20)];
+        nodes.sort_by(|a, b| a.pubkey.cmp(&b.pubkey));
+        let target = nodes.iter().find(|n| n.name == "Hilltop").unwrap().pubkey;
+        app.directory = Some(Directory { nodes, fetched: 0 });
+        // The traced node is a contact (with no location of its own: the map's is used).
+        app.contacts.push(Contact { pubkey: target, kind: proto::ADV_REPEATER, flags: 0, out_path_len: 2, out_path: [0; 64], name: "Hilltop".into(), last_advert: now, lat: 0.0, lon: 0.0, lastmod: now });
+        // Trace path 11 22 [33] 22 11, each hop's SNR, and ours at the end.
+        let pm = app.path_map("Trace", target, vec![vec![0x11], vec![0x22]], vec![vec![0x22], vec![0x11]], &[6.0, 2.0, -3.0, 1.0, 4.0], Some(-1.5));
+        let names: Vec<&str> = pm.points.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["you", "Relay A", "Relay B", "Hilltop", "Relay B", "Relay A", "you"]);
+        assert_eq!(pm.target, 3);
+        assert_eq!(pm.points[1].snr, Some(6.0));
+        assert_eq!(pm.points[3].snr, Some(-3.0));
+        assert_eq!(pm.points[6].snr, Some(-1.5));
+        assert!(pm.points.iter().all(|p| p.pos.is_some()));
     }
 
     #[test]

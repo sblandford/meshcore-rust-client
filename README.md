@@ -59,7 +59,8 @@ companion radios. It runs on Linux, Windows and macOS, and connects over **USB s
   rings that fade the longer they haven't been heard. Filter by type, age and your own radio settings, search
   by name, hover for details, click to open a chat or add a node to your contacts. Repeater neighbour lists
   (in the chat view and the Manage window) have their own map, with a line to each neighbour coloured by
-  signal strength.
+  signal strength, and so do the repeats heard of your own messages (Message details), traces (each link
+  coloured by how well it was heard) and path discovery (route out and route back).
 - **Node directory (on by default; can be switched off in Settings › Node):** names relays, repeater neighbours and unknown senders that
   aren't in your contacts, using the public node list of the official MeshCore map (map.meshcore.io; no account
   or API key). The whole list (about 20 MB) is downloaded once a day with your system's `curl`, so nothing reveals
