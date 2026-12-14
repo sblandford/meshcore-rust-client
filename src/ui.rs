@@ -3148,7 +3148,8 @@ mod tests {
                 if p.extension().is_none_or(|x| x != "rs") {
                     continue;
                 }
-                let text = std::fs::read_to_string(&p).unwrap();
+                // (Windows checkouts may have CRLF line endings.)
+                let text = std::fs::read_to_string(&p).unwrap().replace("\r\n", "\n");
                 let code = text.split("#[cfg(test)]\nmod tests").next().unwrap();
                 for line in code.lines().filter(|l| !l.trim_start().starts_with("//")) {
                     missing.extend(line.chars().filter(|c| !c.is_ascii() && !c.is_whitespace() && !UI_GLYPHS.contains(*c)));
